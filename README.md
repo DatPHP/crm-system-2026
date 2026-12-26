@@ -14,12 +14,44 @@
 
 A full-stack CRM system for managing orders, products, customers, and categories — built with modern web technologies as a portfolio project. Features **real-time updates via WebSocket**, a **Redis caching layer** for high-performance reads, a **persistent in-app notification system**, and a **dark / light mode** UI toggle.
 
+Since **Phase C** the product is a **multi-tenant B2B SaaS**: any business can sign up its own company in one step, invite its team and run its orders in a workspace that is isolated from every other company — on a single shared deployment. A platform operator can see and suspend companies from a dedicated console.
+
+> **What's new in Phase C (multi-tenancy) at a glance**
+>
+> | Area | Before | Now |
+> | --- | --- | --- |
+> | Who can use it | One company, public self-registration (everyone joined the same data) | Unlimited companies; **Register your company** creates a workspace + owner |
+> | Data isolation | None | Every business row carries `tenantId`; Prisma extension filters automatically and **fails closed** |
+> | Team | Users could only self-register | Owner/Admin **invite, lock, unlock** members from the Team page |
+> | Operations | No operator view | **Platform console**: list companies with usage counts, suspend / reactivate instantly |
+> | Real-time | Broadcast to every connected browser | JWT-authenticated sockets, events only reach the **same company** |
+> | Order numbers | `count()`-based, could collide under load | Per-company atomic sequence; conditional stock decrement prevents overselling |
+> | Cache / files / e-mail | Shared keys and folders, generic branding | Tenant-prefixed keys, `crm/{tenantId}/…` folders, company-branded, HTML-escaped e-mails |
+> | Security | Plain-text passwords could reach the audit log | Secrets redacted; locked user / suspended company is cut off on the next request and socket |
+> | Quality gate | Unit tests | + two-company isolation e2e (HTTP + WebSocket + real PostgreSQL) on every PR |
+
 🌐 **Live Demo:** [https://crm-system-2026.vercel.app](https://crm-system-2026.vercel.app)
 
 > **Demo Account**
 >
 > - **Email:** `admin@gmail.com`
 > - **Password:** `password123`
+>
+> The demo account is the owner (`SUPER_ADMIN`) of **Default Company**, the tenant that holds all data created before Phase C.
+
+> **Try multi-tenancy:** open [/register](https://crm-system-2026.vercel.app/register), create your own company, and you will start with an empty workspace — none of the demo company's data is visible to you, and vice versa.
+
+<details>
+<summary><b>📚 Table of contents</b></summary>
+
+- [Tech Stack](#️-tech-stack) · [Key Features](#-key-features) · [Architecture](#️-architecture-diagram)
+- [WebSocket Real-Time](#-websocket-real-time) · [Notifications](#-persistent-notification-system) · [Dark / Light Mode](#-dark--light-mode) · [Redis Cache](#-redis-caching-layer)
+- [RBAC & permission matrix](#-role-based-access-control-rbac) · [Multi-Tenancy (Phase C)](#-multi-tenancy-phase-c) · [Business workflows](#-business-workflows-phase-c)
+- [Database ERD](#️-database-erd-entity-relationship-diagram) · [API Request Flow](#-api-request-flow) · [API Reference](#-api-reference) · [Folder Structure](#-folder-structure)
+- [Local Development](#-environment-setup--local-development) · [Deployment & Operations](#️-deployment-architecture)
+- [Product Vision & Commercial Operations](#-product-vision--commercial-operations-vietnam) · [Technical & Product Review](#-technical--product-review-phase-c) · [Roadmap](#️-roadmap)
+
+</details>
 
 ---
 
@@ -122,6 +154,11 @@ Our tech stack is carefully chosen to ensure scalability, type safety, and an ex
 | Feature                               | Description                                                                                                                     |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | 🏢 **Multi-Tenancy (SaaS)**           | Many companies on one deployment with row-level isolation: tenant-scoped Prisma extension, tenant-prefixed cache, per-company WebSocket rooms, per-company order numbers, team & platform admin |
+| 🏗️ **Self-service Company Sign-up**   | `Register your company` creates a tenant, its order sequence and the owner (`SUPER_ADMIN`) in one transaction; the old public self-register is closed (410) |
+| 👥 **Team Management**                | Owner/Admin invite members (Admin may only add Staff), lock / unlock accounts; locking revokes refresh tokens and drops live sockets immediately |
+| 🛰️ **Platform Console**               | Platform admins list every company with users / customers / orders counts and suspend or reactivate a company in one click |
+| 🔒 **Graceful Session Security**      | Suspended company / locked user → the app wipes tokens, cache and socket and explains why on the login page; parallel token refreshes are de-duplicated |
+| 🔢 **Per-company Order Numbering**    | `ORD-YYYYMMDD-NNN` from an atomic per-tenant sequence; stock is decremented conditionally so concurrent orders can never oversell |
 | 🛡️ **Error Tracking**                 | Sentry integration on both frontend and backend for real-time error tracking and performance profiling                          |
 | 🕵️ **Audit Logs**                     | Detailed tracking of all entity mutations (create/update/delete) with before/after state capture                                |
 | 🔐 **JWT Auth + RBAC**                | Access/refresh token flow. Three roles: `SUPER_ADMIN`, `ADMIN`, `STAFF`                                                         |
@@ -139,7 +176,7 @@ Our tech stack is carefully chosen to ensure scalability, type safety, and an ex
 | 🔑 **Forgot / Reset Password**        | Token-based password reset flow with expiry, delivered via email                                                                |
 | 📱 **Responsive Layout**              | Collapsible sidebar (desktop) + slide-in drawer (mobile)                                                                        |
 | 🐳 **Docker Support**                 | Single `docker-compose up --build` starts both services locally                                                                 |
-| 🧪 **Testing**                        | Jest unit tests for services; Playwright E2E test suite for the frontend                                                        |
+| 🧪 **Testing**                        | Jest unit tests for services; Playwright E2E test suite for the frontend; two-company isolation e2e (HTTP + WebSocket + real PostgreSQL) gating every PR |
 
 ---
 
@@ -191,6 +228,43 @@ graph TD
     subgraph Database
         Prisma -->|TCP / Connection Pool| DB[(Neon Serverless PostgreSQL)]
     end
+```
+
+> Since Phase C the gateway no longer broadcasts to every client: events go to the `tenant:{id}` room of the company that produced them (see below).
+
+### Multi-tenant request path (Phase C)
+
+Every request is resolved to exactly one company **before** any business code runs, and every layer below uses that company implicitly — services never pass `tenantId` around by hand.
+
+```mermaid
+graph LR
+    subgraph Browser
+        UI["React SPA<br/>auth store: user + tenant"]
+        SOCK["Socket.io client<br/>auth: { token }"]
+    end
+
+    subgraph NestJS
+        JWT["JwtStrategy<br/>reload user + tenant,<br/>reject locked / suspended"]
+        CLS["TenantContext<br/>nestjs-cls (AsyncLocalStorage)"]
+        SVC["Services"]
+        EXT["Prisma tenant extension<br/>where tenantId = ctx<br/>data.tenantId = ctx"]
+        CACHE["CacheService<br/>key = ns:t:{tenantId}:key"]
+        GW["EventsGateway<br/>rooms tenant:{id} / user:{id}"]
+        AUD["AuditInterceptor<br/>runAsTenant + redaction"]
+    end
+
+    DB[("PostgreSQL<br/>tenantId NOT NULL<br/>fail-closed DEFAULT")]
+    R[("Redis")]
+    CDN["Cloudinary<br/>crm/{tenantId}/..."]
+
+    UI -->|"Bearer JWT (tenantId claim)"| JWT --> CLS --> SVC
+    SVC --> EXT --> DB
+    SVC --> CACHE --> R
+    SVC -->|emitToCurrentTenant| GW
+    SVC --> CDN
+    SOCK -->|"handshake JWT"| GW
+    GW -->|"only same company"| SOCK
+    AUD --> EXT
 ```
 
 ---
@@ -597,6 +671,27 @@ remove(@Param('id') id: string) {
 
 Roles are **per company**: the `SUPER_ADMIN` is the owner of one company. Operating the whole platform is a separate flag, `users.isPlatformAdmin` (see below).
 
+### Permission matrix (verified against the controllers)
+
+Roles apply **inside one company**. `isPlatformAdmin` is an independent flag for operating the platform.
+
+| Capability | STAFF | ADMIN | SUPER_ADMIN (owner) | Platform admin |
+| --- | :---: | :---: | :---: | :---: |
+| View dashboard, orders, products, customers, categories | ✅ | ✅ | ✅ | – (own company only) |
+| Create / edit / cancel orders | ❌ | ✅ | ✅ | – |
+| Create / edit / delete products, categories, customers; product images | ❌ | ✅ | ✅ | – |
+| Export Excel / PDF, download invoices | ✅ | ✅ | ✅ | – |
+| Own profile, avatar, password, notification bell | ✅ | ✅ | ✅ | – |
+| Receive order notifications (persistent) | ❌ | ✅ | ✅ | – |
+| Team: list members | ❌ | ✅ | ✅ | – |
+| Team: invite | ❌ | STAFF only | STAFF / ADMIN | – |
+| Team: lock / unlock | ❌ | STAFF only | everyone except self | – |
+| Audit logs | ❌ | ❌ | ✅ (own company) | – |
+| List all companies, suspend / reactivate | ❌ | ❌ | ❌ | ✅ (never its own company) |
+
+> **Note on `STAFF`:** since the hardening release (PR #5) order creation and every write on business data require `ADMIN` or higher; `STAFF` is a read-and-export role. The bullet list above describes the original intent and is kept for history.
+> Nobody can lock the company owner, change their own status, or create another `SUPER_ADMIN`.
+
 ---
 
 ## 🏢 Multi-Tenancy (Phase C)
@@ -647,12 +742,209 @@ Isolation is **row-level in application code**. It is only as correct as that co
 
 ---
 
+## 🔀 Business Workflows (Phase C)
+
+The flows below are the ones that changed or were introduced with multi-tenancy. Each one is covered by an automated test (`backend/test/tenant-isolation.e2e-spec.ts`, unit specs) and was accepted manually in the browser.
+
+### 1. Company onboarding — from visitor to first order
+
+```mermaid
+sequenceDiagram
+    actor Owner as Visitor (future owner)
+    participant FE as RegisterPage
+    participant API as POST /auth/register-company
+    participant DB as PostgreSQL (transaction)
+
+    Owner->>FE: company name, name, e-mail, password (8–72)
+    FE->>API: submit (rate limit 5 / 10 min / IP)
+    API->>DB: e-mail globally unique?
+    alt e-mail taken
+        API-->>FE: 409 Conflict
+    else
+        API->>DB: INSERT tenants (slug from name, plan FREE)
+        API->>DB: INSERT tenant_sequences (order, 0)
+        API->>DB: INSERT users (role SUPER_ADMIN, tenantId)
+        DB-->>API: COMMIT
+        API-->>FE: access + refresh token, user { role, tenant }
+        FE->>FE: clear React Query cache, store user + tenant
+        FE-->>Owner: empty dashboard, company name in header
+    end
+    Note over Owner,FE: Activation path: add categories → products → customers → first order → invite team
+```
+
+### 2. Request lifecycle — how a request is pinned to one company
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant G as JwtAuthGuard / JwtStrategy
+    participant T as TenantContext (CLS)
+    participant S as Service
+    participant P as Prisma + tenant extension
+    participant DB as PostgreSQL
+
+    C->>G: GET /api/customers (Bearer JWT with tenantId)
+    G->>P: runWithoutTenant: load user + tenant by id
+    alt token tenantId ≠ user.tenantId
+        G-->>C: 401
+    else user locked / company suspended
+        G-->>C: 403 { code: USER_DEACTIVATED | TENANT_SUSPENDED }
+    else ok
+        G->>T: setTenantId(user.tenantId)
+        G->>S: handler(request.user)
+        S->>P: customer.findMany({ where: { search } })
+        P->>DB: ... WHERE tenantId = 7 AND (search)
+        DB-->>C: only company 7 rows
+    end
+    Note over P: no tenant in context → TenantContextMissingError (fail closed)
+```
+
+### 3. Team management — invite, lock, unlock
+
+```mermaid
+flowchart TD
+    A["Owner / Admin opens Team page"] --> B{"Action"}
+    B -->|Invite| C["POST /users {name, email, password, role}"]
+    C --> D{"actor = ADMIN and role ≠ STAFF?"}
+    D -->|yes| E["403 ADMIN can only invite STAFF"]
+    D -->|no| F["User created in actor's company<br/>(e-mail must be globally unique)"]
+    B -->|Lock| G["PATCH /users/:id/status {isActive:false}"]
+    G --> H{"self? owner? ADMIN on non-STAFF?"}
+    H -->|yes| I["403"]
+    H -->|no| J["isActive = false<br/>delete refresh tokens<br/>disconnect user sockets"]
+    J --> K["Member's next API call → 403 USER_DEACTIVATED<br/>frontend wipes session → /login?reason=USER_DEACTIVATED"]
+    B -->|Unlock| L["PATCH /users/:id/status {isActive:true}<br/>member can log in again"]
+```
+
+### 4. Platform operations — suspend and reactivate a company
+
+```mermaid
+sequenceDiagram
+    actor Op as Platform admin
+    participant API as /platform/tenants
+    participant DB as PostgreSQL
+    participant GW as EventsGateway
+    actor U as Users of company B
+
+    Op->>API: GET /platform/tenants
+    API-->>Op: companies + users / customers / orders counts
+    Op->>API: PATCH /platform/tenants/B/status {isActive:false}
+    alt B is the operator's own company
+        API-->>Op: 403
+    else
+        API->>DB: tenants.isActive = false
+        API->>DB: DELETE refresh_tokens WHERE tenantId = B
+        API->>GW: disconnectTenant(B)
+        GW-->>U: sockets closed
+        U->>API: any request → 403 TENANT_SUSPENDED → login page explains why
+        Op->>API: PATCH ... {isActive:true} → company B can log in again, data intact
+    end
+```
+
+### 5. Order creation — per-company numbering, no overselling
+
+```mermaid
+sequenceDiagram
+    participant C as Admin
+    participant S as OrdersService
+    participant DB as PostgreSQL (transaction)
+    participant GW as EventsGateway
+    participant N as NotificationsService
+
+    C->>S: POST /orders { customerId, items }
+    S->>DB: customer exists in this company? (else 404)
+    S->>DB: products exist in this company? (else 404)
+    S->>DB: UPSERT tenant_sequences SET value = value + 1 RETURNING value
+    S->>DB: INSERT order ORD-YYYYMMDD-NNN + items + history
+    loop each item
+        S->>DB: UPDATE products SET stock = stock - q WHERE id AND stock >= q
+        alt 0 rows updated
+            DB-->>C: ROLLBACK → 400 "no longer has enough stock"
+        end
+    end
+    DB-->>S: COMMIT
+    S->>GW: order:created → room tenant:{id} only
+    S->>N: notify ADMIN / SUPER_ADMIN of this company
+    S-->>C: 201 + branded confirmation e-mail to the customer (async)
+```
+
+### 6. Real-time connection — authenticated sockets and company rooms
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant GW as EventsGateway
+    participant DB as PostgreSQL
+
+    B->>GW: connect { auth: { token } } (read fresh on every reconnect)
+    GW->>GW: verify JWT
+    GW->>DB: user active? company active? tenant matches?
+    alt invalid
+        GW-->>B: auth:error, disconnect
+    else valid
+        GW->>GW: join tenant:{tenantId}, user:{userId}
+        GW-->>B: events of this company only
+    end
+```
+
+### 7. Session end and token refresh
+
+```mermaid
+flowchart LR
+    A["Several requests get 401<br/>(access token expired)"] --> B["ONE shared POST /auth/refresh<br/>(single-flight)"]
+    B -->|200| C["store rotated tokens<br/>retry every waiting request"]
+    B -->|"401 / 403"| D["forceLogout(reason)"]
+    E["Any request → 403 TENANT_SUSPENDED / USER_DEACTIVATED"] --> D
+    D --> F["clear tokens, persisted store,<br/>React Query cache, socket"]
+    F --> G["/login?reason=… banner"]
+```
+
+On the server the refresh token is **claimed atomically** (`deleteMany` + `count`): of N parallel refreshes with one token exactly one succeeds, the others get a clean 401.
+
+### 8. Zero-surprise schema migration on deploy
+
+```mermaid
+flowchart TD
+    A["merge to main"] --> B["Render build"]
+    B --> C["start: prisma migrate deploy"]
+    C --> D["Step 1: add tenants, tenant_sequences,<br/>nullable tenantId columns"]
+    D --> E["Step 2: create Default Company,<br/>backfill all rows, seed order counter"]
+    E --> F["Step 3: catch up rows written by the old instance,<br/>bump counter, assert no NULL,<br/>NOT NULL + fail-closed DEFAULT,<br/>tenant-compound unique indexes"]
+    F --> G["node dist/main.js"]
+    G --> H["smoke test + Render logs"]
+    C -.->|"migration fails"| X["new instance never starts,<br/>old version keeps serving"]
+```
+
+Rehearsed on a copy of production data (including simulated writes from the old instance between steps 2 and 3) before the real run; a JSON backup of the `public` schema was taken first and Neon point-in-time restore is the second safety net.
+
+---
+
 ## 🗄️ Database ERD (Entity Relationship Diagram)
+
+> Updated for Phase C: `tenants` and `tenant_sequences` are new, and every business table carries `tenantId`.
 
 ```mermaid
 erDiagram
+    tenants {
+        Int id PK
+        String name
+        String slug UK
+        String plan
+        Boolean isActive
+        DateTime createdAt
+        DateTime updatedAt
+    }
+
+    tenant_sequences {
+        Int tenantId PK,FK
+        String name PK
+        Int value
+    }
+
     users {
         Int id PK
+        Int tenantId FK
+        Boolean isPlatformAdmin
         String name
         String email
         String password
@@ -665,6 +957,7 @@ erDiagram
 
     customers {
         Int id PK
+        Int tenantId FK
         String fullName
         String email
         String phone
@@ -676,6 +969,7 @@ erDiagram
 
     categories {
         Int id PK
+        Int tenantId FK
         String name
         String slug
         String description
@@ -685,6 +979,7 @@ erDiagram
 
     products {
         Int id PK
+        Int tenantId FK
         String title
         String sku
         String description
@@ -701,6 +996,7 @@ erDiagram
 
     orders {
         Int id PK
+        Int tenantId FK
         String orderCode
         Decimal totalPrice
         OrderStatus status
@@ -732,6 +1028,7 @@ erDiagram
         Int id PK
         String token
         Int userId FK
+        Int tenantId
         DateTime expiresAt
         DateTime createdAt
     }
@@ -746,6 +1043,7 @@ erDiagram
 
     notifications {
         Int id PK
+        Int tenantId FK
         String title
         String message
         String type
@@ -757,6 +1055,7 @@ erDiagram
 
     audit_logs {
         Int id PK
+        Int tenantId FK
         String action
         String entity
         Int entityId
@@ -769,6 +1068,15 @@ erDiagram
         String userName
         String userRole
     }
+
+    tenants ||--o{ users : "employs"
+    tenants ||--o{ customers : "owns"
+    tenants ||--o{ categories : "owns"
+    tenants ||--o{ products : "owns"
+    tenants ||--o{ orders : "owns"
+    tenants ||--o{ notifications : "scopes"
+    tenants ||--o{ audit_logs : "scopes"
+    tenants ||--o{ tenant_sequences : "numbers"
 
     users ||--o{ orders : "creates"
     users ||--o{ audit_logs : "performs"
@@ -817,6 +1125,44 @@ erDiagram
 | `userId`    | `Int FK`   | User who performed the action                                                   |
 | `userName`  | `String`   | Name of the user (denormalized for safety)                                      |
 | `userRole`  | `String`   | Role of the user at the time of action                                          |
+| `tenantId`  | `Int FK`   | Company the action belongs to (Phase C); secrets in `before`/`after` are redacted |
+
+### `tenants` table — new in Phase C
+
+| Column      | Type       | Description                                                                 |
+| ----------- | ---------- | --------------------------------------------------------------------------- |
+| `id`        | `Int PK`   | Company id — the value carried in the JWT `tenantId` claim                  |
+| `name`      | `String`   | Display name (header, sidebar, e-mail branding)                             |
+| `slug`      | `String`   | Globally unique, generated from the name (`cong-ty-alpha-2`)                |
+| `plan`      | `String`   | `FREE` \| `PRO` \| `ENTERPRISE` — stored and shown, **not enforced yet**     |
+| `isActive`  | `Boolean`  | `false` = suspended by a platform admin: every request returns 403          |
+| `createdAt` / `updatedAt` | `DateTime` | Timestamps                                                     |
+
+### `tenant_sequences` table — new in Phase C
+
+| Column     | Type          | Description                                                                 |
+| ---------- | ------------- | --------------------------------------------------------------------------- |
+| `tenantId` | `Int PK, FK`  | Company (cascade delete)                                                    |
+| `name`     | `String PK`   | Counter name — currently `order`                                            |
+| `value`    | `Int`         | Last value handed out; incremented with one atomic `UPSERT … RETURNING`     |
+
+### Tenant scope per table
+
+| Table | `tenantId` | Filtered automatically | Unique keys | How it stays isolated |
+| --- | :---: | :---: | --- | --- |
+| `users` | ✅ | ✅ | `email` (global) | extension; login looks up by e-mail with an explicit bypass |
+| `customers` | ✅ | ✅ | – | extension |
+| `categories` | ✅ | ✅ | `(tenantId, slug)` | extension + parent must belong to the same company |
+| `products` | ✅ | ✅ | `(tenantId, sku)` | extension + category checked on create / move |
+| `orders` | ✅ | ✅ | `(tenantId, orderCode)` | extension + customer / products checked |
+| `notifications` | ✅ | ✅ | – | extension |
+| `audit_logs` | ✅ | ✅ | – | written with `runAsTenant` |
+| `order_items`, `order_histories` | – | – | – | only reached through a scoped `order` |
+| `refresh_tokens` | nullable | – | `token` | looked up by token, then tenant re-checked |
+| `password_reset_tokens` | – | – | `token`, `userId` | looked up by token |
+| `tenants`, `tenant_sequences` | – | – | `slug` / `(tenantId, name)` | platform service / order service only |
+
+> The `tenantId` column default is `NULLIF(current_setting('app.tenant_id', true), '')::int`. The application never sets that variable, so any raw `INSERT` that forgets the tenant fails with `NOT NULL` instead of silently landing in the wrong company.
 
 ---
 
@@ -890,7 +1236,50 @@ sequenceDiagram
     Controller-->>Client: 201 Created (JSON)
 ```
 
+> **Phase C changes to both flows:** cache keys are logical in code (`orders:all:1:10`) but stored as `{CACHE_NAMESPACE:}t:{tenantId}:orders:all:1:10`, so `delPattern('orders:*')` only clears the caller's company; every Prisma query above runs through the tenant extension; the WebSocket events go to the company room `tenant:{id}` instead of all tabs; notifications reach only the admins of that company; the order code comes from the per-company sequence. The detailed version is [workflow 5](#5-order-creation--per-company-numbering-no-overselling).
+
 ---
+
+## 📖 API Reference
+
+Interactive documentation: **`/api/docs`** (Swagger). All routes are prefixed with `/api`; all except `/auth/*` need `Authorization: Bearer <accessToken>`. Every route below is automatically scoped to the caller's company.
+
+| Area | Endpoint | Roles | Notes |
+| --- | --- | --- | --- |
+| Auth | `POST /auth/register-company` | public | Creates company + owner. 5 req / 10 min / IP |
+| | `POST /auth/login` | public | 20 req / min. Locked user / suspended company → 403 with `code` |
+| | `POST /auth/refresh` | public | Rotating, one-time refresh token. 60 req / min |
+| | `POST /auth/logout` | public | Revokes the refresh token |
+| | `POST /auth/forgot-password`, `POST /auth/reset-password` | public | Token e-mailed via Resend |
+| | `POST /auth/register` | – | **410 Gone** (replaced by register-company) |
+| Users & team | `GET/PATCH /users/profile`, `PATCH /users/avatar`, `PATCH /users/password` | any | Own account |
+| | `GET /users`, `POST /users`, `PATCH /users/:id/status` | ADMIN+ | Team list / invite / lock-unlock (rules in the permission matrix) |
+| Platform | `GET /platform/tenants` | platform admin | Companies with counts |
+| | `PATCH /platform/tenants/:id/status` | platform admin | Suspend / reactivate (not your own) |
+| Business data | `GET /customers`, `/products`, `/categories`, `/orders` (+ `/:id`) | any | Search + pagination |
+| | `POST/PATCH/DELETE` on the same resources, `PATCH /orders/:id/cancel` | ADMIN+ | Foreign ids from another company → 404 |
+| | `POST/DELETE /upload/products/:id/image` | ADMIN+ | Cloudinary `crm/{tenantId}/products` |
+| Insights | `GET /dashboard/summary` | any | Cached per company |
+| | `GET /export/{customers,products,orders}/excel`, `/export/orders/pdf`, `/export/orders/:id/invoice` | any | Only the caller's company |
+| | `GET /audit-logs`, `GET /audit-logs/stats` | SUPER_ADMIN | Own company only, secrets redacted |
+| Notifications | `GET /notifications`, `PATCH /:id/read`, `PATCH /read-all`, `DELETE /:id`, `DELETE /clear/read` | any | Own notifications |
+
+**Error contract used by the frontend**
+
+| Status | `code` | Meaning | Frontend behaviour |
+| --- | --- | --- | --- |
+| 400 | – | Validation failed, unknown field (incl. a client-sent `tenantId`), out of stock | Toast with the message |
+| 401 | – | Missing / expired / foreign token | One shared refresh, then retry; else logout |
+| 403 | `TENANT_SUSPENDED` | Company suspended by the platform | Wipe session → login banner |
+| 403 | `USER_DEACTIVATED` | Account locked by the company | Wipe session → login banner |
+| 403 | – | Role not allowed | Toast, stay on page |
+| 404 | – | Not found **or belongs to another company** (never reveals existence) | Toast / empty state |
+| 409 | – | Duplicate e-mail / SKU / slug | Toast |
+| 410 | – | `/auth/register` retired | Register page uses register-company |
+| 429 | – | Rate limit | Toast |
+
+---
+
 
 ## 📁 Folder Structure
 
@@ -935,7 +1324,12 @@ crm-system/
 │   │   │   └── CRMLayout.tsx     # Shell: Sidebar (desktop/mobile) + Header + <Outlet>
 │   │   │
 │   │   ├── lib/                  # Shared utilities
-│   │   │   └── axios.ts          # Axios instance with base URL + JWT interceptors
+│   │   │   ├── axios.ts          # Axios instance with base URL + JWT interceptors
+│   │   │   │                     #   (single-flight refresh, 403 lock → forceLogout)
+│   │   │   ├── session.ts        # 🔒 clearLocalSession / forceLogout(reason) / logout messages
+│   │   │   ├── queryClient.ts    # Shared React Query client (cleared on login/logout)
+│   │   │   ├── team-rules.ts     # canManage(actor, member) — mirrors the API rules
+│   │   │   └── api-error.ts      # apiErrorMessage / apiErrorCode helpers
 │   │   │
 │   │   ├── pages/                # Route-level page components
 │   │   │   ├── DashboardPage.tsx     # Stats cards + recent orders + orders by status
@@ -948,11 +1342,15 @@ crm-system/
 │   │   │   ├── ProfilePage.tsx       # Avatar upload, name edit, password change
 │   │   │   ├── LoginPage.tsx         # Email/password login
 │   │   │   ├── RegisterPage.tsx      # Register a new company (tenant + owner)
+│   │   │   ├── TeamPage.tsx          # 👥 Team members: invite, lock / unlock (ADMIN+)
+│   │   │   ├── PlatformPage.tsx      # 🛰️ Companies console: counts, suspend / activate
+│   │   │   ├── AuditLogsPage.tsx     # 🕵️ Audit trail (SUPER_ADMIN)
 │   │   │   ├── ForgotPasswordPage.tsx  # Request password reset email
 │   │   │   └── ResetPasswordPage.tsx   # Token-based password reset
 │   │   │
 │   │   ├── routes/
-│   │   │   └── ProtectedRoute.tsx    # Guards authenticated pages; redirects to /login
+│   │   │   ├── ProtectedRoute.tsx    # Guards authenticated pages; redirects to /login
+│   │   │   └── RequireRole.tsx       # Role / platform-admin gate for /team and /platform
 │   │   │
 │   │   ├── services/             # API communication layer (Axios wrappers)
 │   │   │   ├── category.service.ts
@@ -961,10 +1359,13 @@ crm-system/
 │   │   │   ├── notification.service.ts  # 🔔 GET, mark-read, delete notifications
 │   │   │   ├── order.service.ts
 │   │   │   ├── product.service.ts
-│   │   │   └── user.service.ts          # Profile, avatar, password change
+│   │   │   ├── user.service.ts          # Profile, avatar, password change
+│   │   │   ├── team.service.ts          # 👥 List / invite / lock team members
+│   │   │   ├── platform.service.ts      # 🛰️ Companies list, suspend / activate
+│   │   │   └── audit.service.ts         # Audit log queries
 │   │   │
 │   │   ├── store/                # Zustand global state
-│   │   │   ├── auth.store.ts     # User session: tokens, user object, login/logout
+│   │   │   ├── auth.store.ts     # User session: user (role, tenant, isPlatformAdmin), login/logout
 │   │   │   └── theme.store.ts    # 🌗 Theme: light/dark, persist to localStorage
 │   │   │
 │   │   ├── types/                # Shared TypeScript interfaces & enums
@@ -978,9 +1379,13 @@ crm-system/
 └── backend/                      # NestJS 11 application
     ├── prisma/
     │   ├── schema.prisma         # Database schema & enums (all models)
-    │   └── migrations/           # Prisma migration history
+    │   ├── migrations/           # Prisma migration history (incl. 3-step tenant migration)
+    │   ├── seed-tenant-migration.ts   # Backfill / --check that no row lacks a tenant
+    │   └── promote-platform-admin.ts  # npm run platform:admin -- <email> [--revoke]
     ├── src/
     │   ├── main.ts               # Bootstrap: Swagger, CORS, pipes, Helmet
+    │   ├── app.setup.ts          # configureApp(): prefix, Helmet, CORS, pipes, filter,
+    │   │                         #   audit interceptor — shared by main.ts and e2e tests
     │   ├── app.module.ts         # Root module (imports all feature modules)
     │   ├── instrument.ts         # 🛡️ Sentry profiling & tracing setup
     │   │
@@ -1001,7 +1406,8 @@ crm-system/
     │   │   ├── gateway.module.ts #   @Global() module
     │   │   └── events.gateway.ts #   emitOrderCreated / emitOrderUpdated /
     │   │                         #   emitDashboardUpdated / emitNotification
-    │   ├── guards/               # JwtAuthGuard, RolesGuard
+    │   ├── guards/               # JwtAuthGuard, JwtStrategy (tenant + lock checks),
+    │   │                         #   RolesGuard, PlatformAdminGuard
     │   ├── mail/                 # Transactional email (Resend) + HTML templates
     │   ├── notifications/        # 🔔 Persistent notification system
     │   │   ├── notifications.module.ts
@@ -1011,11 +1417,17 @@ crm-system/
     │   │   ├── notifications.controller.spec.ts
     │   │   └── notifications.service.spec.ts
     │   ├── orders/               # Order lifecycle (create tx, update, cancel, history)
+    │   ├── platform/             # 🛰️ Platform admin: list companies, suspend / activate
     │   ├── prisma/               # PrismaService wrapper
+    │   │   └── tenant.extension.ts   # 🏢 Automatic tenant filtering (fail closed)
+    │   ├── tenant/               # 🏢 TenantContext (nestjs-cls) + test mock
     │   ├── products/             # Product CRUD + Cloudinary image management
     │   ├── upload/               # Multipart image upload handling (Multer)
     │   └── users/                # User management, profile, avatar, password
-    └── test/                     # Jest E2E integration tests
+    └── test/                     # Jest E2E integration tests (real PostgreSQL, non-public schema)
+        ├── tenant-isolation.e2e-spec.ts  # Two companies over HTTP + WebSocket
+        ├── tenant-prisma.e2e-spec.ts     # Extension isolation at the Prisma layer
+        └── app.e2e-spec.ts               # Smoke: auth required, 410, validation
 ```
 
 ---
@@ -1149,9 +1561,9 @@ cd frontend && npm run test:e2e
 
 We utilize continuous deployment mechanisms and GitHub Actions for rapid and safe delivery:
 
-- **CI/CD (GitHub Actions):** Automated workflows (`ci.yml`, `deploy.yml`) run on every push and pull request to ensure code quality (linting, tests) and trigger deployments.
+- **CI/CD (GitHub Actions):** Automated workflows (`ci.yml`, `deploy.yml`) run on every push and pull request to ensure code quality (linting, tests) and trigger deployments. Since Phase C, `ci.yml` also runs the **`backend-isolation`** job: a throwaway `postgres:16` container, `prisma migrate deploy` from an empty database, `db:tenant-check`, then the two-company e2e suite — the Docker build only runs if it passes. GitGuardian scans every pull request for secrets.
 - **Frontend (Vercel):** Automatically builds and deploys the React SPA on every push to the `main` branch. Environment variables for production are managed in the Vercel dashboard. `vercel.json` handles SPA routing rewrites.
-- **Backend (Render):** Connected to the GitHub repository. Builds the NestJS app, runs Prisma migrations during the build step, and serves both the REST API and the WebSocket server on the same port.
+- **Backend (Render):** Connected to the GitHub repository. Builds the NestJS app, runs Prisma migrations, and serves both the REST API and the WebSocket server on the same port. Migrations run at **start** (`start:prod` = `prisma migrate deploy && node dist/main.js`), so a failing migration never replaces the running version.
 - **Database (Neon.tech):** Serverless Postgres scales automatically and connects to the Render backend via secure connection pooling.
 - **Cache (Upstash):** Serverless Redis accessed over HTTPS REST API. Set two environment variables in Render and caching is enabled automatically.
 - **Image Storage (Cloudinary):** Product images and user avatars are uploaded to Cloudinary. Public IDs are stored in the database for deletion management.
@@ -1169,7 +1581,152 @@ graph LR
     Render -->|emails| Resend[Resend]
 ```
 
+### Operations runbook (Phase C)
+
+| Topic | Current setup | How to operate |
+| --- | --- | --- |
+| Deploy | Merge to `main` → Render auto-deploy (commit trigger **and** the `deploy.yml` hook; one of the two is cancelled) · Vercel Git integration | Watch the Render deploy reach `live`, then run the smoke test below |
+| Migrations | `start:prod` = `prisma migrate deploy && node dist/main.js` | A failing migration stops the new instance; the old one keeps serving. Fix forward with a new migration; never edit an applied one |
+| Pre-deploy backup | JSON dump of every `public` table + Neon point-in-time restore | Take a dump before any migration that rewrites data |
+| Verify data | `npm run db:tenant-check` | Must print `No NULL tenantId left` |
+| Smoke test | login demo → dashboard → register a throwaway company → cross-company GET returns 404 → socket connects | Same checks as `tenant-isolation.e2e-spec.ts`, against production |
+| Platform admin | `npm run platform:admin -- <email> [--revoke]` (needs production `DATABASE_URL`) | Grant to named operators only; never to the public demo account |
+| Suspend a company | Platform page or `PATCH /api/platform/tenants/:id/status` | Takes effect on the next request; sockets dropped immediately |
+| Observability | Sentry (frontend + backend, replays mask all text and media), Render logs | Alert on new 5xx; `AllExceptionsFilter` logs method + path |
+| Cache | Upstash Redis, optional, keys `{CACHE_NAMESPACE:}t:{tenantId}:…` | If Redis is unreachable the app keeps working without cache (current state: the Upstash database must be recreated) |
+| Secrets | Render / Vercel dashboards; CI uses a throwaway Postgres with trust auth and a random JWT secret | GitGuardian scans every PR |
+
 ---
+
+## 🧭 Product Vision & Commercial Operations (Vietnam)
+
+### Vision
+
+> **The order-and-customer operating system for Vietnamese SMEs — simple enough for a 5-person shop, safe enough for a 200-person distributor, and AI-native from day one.**
+
+Phase C turns a single-company demo into a platform: one deployment, many companies, strict isolation, self-service onboarding and an operator console. That is the minimum foundation for selling the product as SaaS.
+
+### Who it is for
+
+| Segment | Typical profile | Pain today | Why this product |
+| --- | --- | --- | --- |
+| Social-commerce & online shops | 2–20 staff selling through Facebook, Zalo, TikTok Shop, Shopee | Orders scattered in chats and spreadsheets, stock mistakes, no customer history | One order book with real-time stock, customer history, export to Excel |
+| B2B distributors / wholesalers | 10–200 staff, sales team + warehouse | Overselling, no audit trail, owner cannot see who changed what | Atomic stock, per-company order numbers, audit log, roles |
+| Service SMEs (spa, education, repair) | 5–50 staff, repeat customers | No CRM, manual reminders | Customer records, notifications, team roles |
+| Agencies / franchises (later) | Several branches or client companies | Separate tools per branch | Multi-company accounts on the same platform |
+
+Vietnamese enterprises are overwhelmingly small and medium-sized, mobile-first, and already pay monthly for POS/accounting tools — the willingness to pay for a focused, local, affordable tool exists; the gap is products that are **simple, Vietnamese-first and trustworthy with data**.
+
+### Positioning against the market
+
+| | Global CRMs (HubSpot, Salesforce, Zoho) | Local suites (e.g. MISA AMIS, Base.vn, Getfly, KiotViet, Sapo) | **This product** |
+| --- | --- | --- | --- |
+| Price for a small team | High, USD | Medium, bundled suites | Low entry (free tier), VND pricing |
+| Fit for VN workflows (Zalo, COD, e-invoice) | Weak | Strong | Planned as first-class integrations |
+| Time to first value | Days–weeks | Days | **Minutes** (self-service company sign-up) |
+| Real-time collaboration | Varies | Varies | Built in (WebSocket per company) |
+| AI | Add-on, English-first | Emerging | Roadmap: Vietnamese-first assistant on tenant-isolated data |
+
+The wedge is **order management with live stock for small teams**, not "another full CRM": win on speed of onboarding and reliability, then expand into customer engagement and AI.
+
+### Packaging & pricing (hypothesis to validate)
+
+The `tenants.plan` column already stores `FREE | PRO | ENTERPRISE`; enforcement and billing are roadmap items.
+
+| Plan | Indicative price (VND / company / month) | Limits & features |
+| --- | --- | --- |
+| **FREE** | 0 | 3 users, ~300 orders / month, core CRM + orders, Excel export, community support |
+| **PRO** | ~299,000 – 499,000 | 15 users, unlimited orders, audit log, PDF invoices, branded e-mails, Zalo notifications, priority support |
+| **ENTERPRISE** | from ~2,000,000 (annual contract) | Unlimited users, SSO, data export / retention SLA, dedicated database or RLS-isolated cluster, onboarding & training, e-invoice integration |
+
+Payments via **VietQR / bank transfer, MoMo, VNPay, ZaloPay**; annual prepay discount; VAT e-invoices issued for every subscription.
+
+### Go-to-market
+
+1. **Product-led acquisition** — free tier + public demo; activation = *first order created within 24 h of sign-up*.
+2. **Content & community** in Vietnamese (Facebook groups for online sellers, YouTube how-tos, templates for order management).
+3. **Partners** — accounting service firms, logistics / COD carriers, POS resellers: referral revenue share.
+4. **Inside sales** for distributors (PRO → ENTERPRISE), with a 14-day assisted onboarding.
+
+### Commercial operations
+
+| Function | How it runs | Platform capability that supports it |
+| --- | --- | --- |
+| Onboarding | Self-service sign-up, guided checklist (categories → products → customers → first order → invite team) | `register-company`, empty isolated workspace, Team page |
+| Account management | Usage review per company, upsell when limits are reached | Platform console counts (users / customers / orders) |
+| Collections & suspension | Grace period, then suspend; data kept, instant reactivation on payment | Suspend / reactivate with immediate effect, no data loss |
+| Support | Tiered: docs → chat → phone for PRO / ENTERPRISE | Audit log for "who changed what", Sentry for errors |
+| Trust & compliance | Data-processing agreement, privacy notice, data export / deletion on request | Tenant isolation, secret redaction, masked session replays |
+
+**North-star and health metrics:** weekly active companies · orders processed per company · activation rate · free → paid conversion · logo and revenue churn · MRR / ARR · CAC payback (target < 12 months) · support tickets per 100 companies · p95 API latency and uptime.
+
+### Compliance in Vietnam (must-have before charging)
+
+- **Personal data protection** — Decree 13/2023/ND-CP and the Personal Data Protection Law (effective 2026): consent, purpose limitation, data-subject requests, breach notification, impact assessments. Customer records in this CRM are personal data; each company is the controller, the platform is the processor.
+- **Cybersecurity & data localisation** — Cybersecurity Law and Decree 53/2022/ND-CP: plan for in-country storage / copies for enterprise customers.
+- **E-invoices** — Decree 123/2020/ND-CP: integrate with an accredited e-invoice provider so orders can produce legal invoices (today: PDF invoice only).
+- **E-commerce & consumer protection** — clear terms of service, pricing and cancellation for the subscription itself.
+
+### AI-native roadmap (the differentiator)
+
+All AI features run **per company** — prompts, retrieval and any fine-tuning only ever see that company's data (the same `tenantId` guarantees as the API), with opt-in and an audit trail.
+
+| Horizon | Feature | Business value |
+| --- | --- | --- |
+| Now → 3 months | **Chat-to-order**: paste a Zalo / Facebook conversation in Vietnamese, the assistant extracts customer, items, address, COD and drafts the order | Removes the most common manual step for social sellers |
+| | Smart search & natural-language reports ("doanh thu tuần này theo sản phẩm") | Owners get answers without spreadsheets |
+| 3 → 6 months | Stock forecasting & re-order suggestions per product | Fewer stock-outs and dead stock |
+| | Customer segmentation, win-back and churn signals, auto-drafted Zalo ZNS messages | Repeat revenue |
+| 6 → 12 months | AI agent that follows up unpaid / undelivered orders, answers order-status questions | Lower support load |
+| | Anomaly detection on the audit log (unusual deletions, discounts) | Owner trust, fraud prevention |
+
+---
+
+## 🧐 Technical & Product Review (Phase C)
+
+An honest assessment from the CTO / product owner / DevOps / business-development perspectives.
+
+### Strengths
+
+- **Isolation by construction, not by discipline** — tenant filtering lives in one Prisma extension, fails closed, and is backed by a database default that rejects unscoped inserts.
+- **Every leak path was enumerated and closed** (cache, sockets, notifications, audit, export, files, e-mail, sequences, dashboard) and is guarded by an automated two-company test in CI on a real PostgreSQL.
+- **Operationally safe rollout** — three-step migration, cutover catch-up, rehearsal on production data, backups, smoke tests.
+- **Commercial primitives exist**: self-service sign-up, plans column, suspend / reactivate, usage counts, team roles.
+
+### Gaps and risks (prioritised)
+
+| # | Gap | Impact | Recommendation |
+| --- | --- | --- | --- |
+| 1 | Isolation is application-level only | One raw query or nested write could leak data | Add **PostgreSQL Row-Level Security** as a second line of defence |
+| 2 | Plans are not enforced, no billing | Cannot monetise; free tier unbounded | Plan limits middleware + subscription/billing module (VietQR / MoMo / VNPay), dunning → auto-suspend |
+| 3 | Currency shown in `$`, UI mixes English and Vietnamese | Feels foreign to the target market | **VND formatting**, i18n (vi / en), Vietnamese address model |
+| 4 | Hosting on free tiers (Render cold starts, Neon free) and the Upstash Redis instance no longer exists | Slow first request, no cache, no SLA | Paid always-on instance, managed Redis, uptime monitoring, define SLO (99.5% → 99.9%) |
+| 5 | E-mail is globally unique | A person cannot belong to two companies (accountants, agencies) | Membership table (user ↔ tenant ↔ role) and a company switcher |
+| 6 | Invites set the member's password directly | Weak onboarding UX and security | E-mail invite with one-time set-password link |
+| 7 | No company data export / deletion, no retention policy | PDPL obligations; enterprise deals blocked | Self-service export, deletion workflow, audit-log retention |
+| 8 | Global rate limits only | One noisy company can affect others | Per-tenant quotas and limits |
+| 9 | No e-invoice, Zalo, payment or marketplace integrations | Lower fit for VN workflows | Prioritise Zalo ZNS + e-invoice + VietQR |
+| 10 | Frontend lint debt (pre-existing `any`, a conditional hook in Audit logs) | Maintainability | Clean up incrementally; make lint a CI gate |
+
+### Verdict
+
+Phase C is **production-ready as a multi-tenant foundation** and safe to open for free sign-ups. It is **not yet ready to charge money**: billing / plan enforcement, VND and Vietnamese localisation, a paid always-on infrastructure tier and PDPL tooling are the gating items for a commercial launch.
+
+---
+
+## 🗺️ Roadmap
+
+| Phase | Theme | Key deliverables |
+| --- | --- | --- |
+| A–B ✅ | Core CRM | Orders, products, customers, categories, real-time, notifications, cache, audit, exports |
+| **C ✅** | **Multi-tenancy** | Tenant isolation, company sign-up, team, platform console, isolation tests in CI |
+| D | Commercial launch | Plans & limits, billing (VietQR / MoMo / VNPay), VND + i18n, e-mail invites, paid infrastructure, SLO & status page |
+| E | Trust & compliance | PostgreSQL RLS, data export / deletion, retention, per-tenant rate limits, PDPL documentation |
+| F | Vietnam integrations | Zalo OA / ZNS, e-invoice provider, carriers (COD), marketplaces |
+| G | AI-native | Chat-to-order, natural-language reports, forecasting, follow-up agent |
+
+---
+
 
 ## 👨‍💻 Author
 
