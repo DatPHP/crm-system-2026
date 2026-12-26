@@ -6,6 +6,8 @@ import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { ConflictException, UnauthorizedException } from '@nestjs/common';
 import { MailService } from '../mail/mail.service';
+import { TenantContext } from '../tenant/tenant-context.service';
+import { createTenantContextMock } from '../tenant/tenant-context.mock';
 
 // ─── MOCK BCRYPT toàn bộ module ───────────────────────
 jest.mock('bcrypt', () => ({
@@ -79,6 +81,7 @@ describe('AuthService', () => {
         { provide: ConfigService, useValue: mockConfigService },
         { provide: PrismaService, useValue: mockPrismaService },
         { provide: MailService, useValue: mockMailService },
+        { provide: TenantContext, useValue: createTenantContextMock() },
       ],
     }).compile();
 

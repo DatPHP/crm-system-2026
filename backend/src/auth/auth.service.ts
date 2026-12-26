@@ -13,6 +13,7 @@ import * as bcrypt from 'bcrypt';
 import { v4 as uuidv4 } from 'uuid';
 import { MailService } from '../mail/mail.service';
 import * as crypto from 'crypto';
+import { TenantContext } from '../tenant/tenant-context.service';
 
 @Injectable()
 export class AuthService {
@@ -22,6 +23,7 @@ export class AuthService {
     private configService: ConfigService,
     private prisma: PrismaService,
     private mailService: MailService,
+    private tenantContext: TenantContext,
   ) {}
 
   async register(dto: RegisterDto) {
@@ -53,7 +55,10 @@ export class AuthService {
   }
 
   async login(dto: LoginDto) {
-    const user = await this.usersService.findByEmail(dto.email);
+    // Email unique toàn cục → tra trước khi biết tenant (bypass có kiểm soát)
+    const user = await this.tenantContext.runWithoutTenant(() =>
+      this.usersService.findByEmail(dto.email),
+    );
     if (!user) throw new UnauthorizedException('Invalid credentials');
 
     const isMatch = await bcrypt.compare(dto.password, user.password);
@@ -135,7 +140,9 @@ export class AuthService {
 
   // Thêm forgotPassword
   async forgotPassword(email: string) {
-    const user = await this.usersService.findByEmail(email);
+    const user = await this.tenantContext.runWithoutTenant(() =>
+      this.usersService.findByEmail(email),
+    );
 
     // Không báo lỗi nếu email không tồn tại — bảo mật
     if (!user) {
@@ -179,11 +186,13 @@ export class AuthService {
     // Hash password mới
     const hashedPassword = await bcrypt.hash(newPassword, 10);
 
-    // Update password
-    await this.prisma.user.update({
-      where: { id: resetRecord.userId },
-      data: { password: hashedPassword },
-    });
+    // Update password — token reset đã chứng minh danh tính, chưa có tenant
+    await this.tenantContext.runWithoutTenant(() =>
+      this.prisma.user.update({
+        where: { id: resetRecord.userId },
+        data: { password: hashedPassword },
+      }),
+    );
 
     // Xóa token đã dùng
     await this.prisma.passwordResetToken.delete({

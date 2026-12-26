@@ -71,7 +71,15 @@ describe('UsersService', () => {
       expect(result).toEqual(selectedUser);
       expect(mockPrismaService.user.findUnique).toHaveBeenCalledWith({
         where: { id: 1 },
-        select: { id: true, name: true, email: true, role: true, avatar: true },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          role: true,
+          avatar: true,
+          tenantId: true,
+          isPlatformAdmin: true,
+        },
       });
     });
   });

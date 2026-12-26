@@ -19,7 +19,15 @@ export class UsersService {
   async findById(id: number) {
     return this.prisma.user.findUnique({
       where: { id },
-      select: { id: true, name: true, email: true, role: true, avatar: true },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        avatar: true,
+        tenantId: true,
+        isPlatformAdmin: true,
+      },
     });
   }
 
