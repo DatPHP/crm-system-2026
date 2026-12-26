@@ -19,14 +19,20 @@ export class CacheService {
   constructor(private config: ConfigService) {
     const url = this.config.get<string>('UPSTASH_REDIS_REST_URL');
     const token = this.config.get<string>('UPSTASH_REDIS_REST_TOKEN');
+    const timeoutMs = Number(this.config.get('CACHE_TIMEOUT_MS')) || 1500;
 
     if (!url || !token) {
       this.logger.warn('⚠️ Redis not configured — caching disabled');
       return;
     }
 
-    this.redis = new Redis({ url, token });
-    this.logger.log('✅ Redis cache ready (Upstash)');
+    this.redis = new Redis({
+      url,
+      token,
+      retry: false,
+      signal: () => AbortSignal.timeout(timeoutMs),
+    });
+    this.logger.log(`✅ Redis cache ready (Upstash, timeout: ${timeoutMs}ms)`);
   }
 
   // ─── GET ──────────────────────────────────────────────
@@ -99,8 +105,8 @@ export class CacheService {
     // 2. Cache miss → lấy từ DB
     const data = await fetcher();
 
-    // 3. Lưu vào cache
-    await this.set(key, data, ttl);
+    // 3. Lưu vào cache (không chặn response nếu Redis chậm/lỗi)
+    void this.set(key, data, ttl);
 
     this.logger.debug(`📦 Cache MISS → DB: ${key}`);
     return data;

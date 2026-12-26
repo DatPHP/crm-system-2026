@@ -1,5 +1,10 @@
 import { useState, useEffect } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  useQuery,
+  useMutation,
+  useQueryClient,
+  keepPreviousData,
+} from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { Plus, Eye } from "lucide-react";
@@ -31,6 +36,7 @@ export default function OrdersPage() {
   const { data: result, isLoading } = useQuery({
     queryKey: ["orders", debouncedSearch, page],
     queryFn: () => orderService.getAll(debouncedSearch || undefined, page),
+    placeholderData: keepPreviousData,
   });
 
   const orders = result?.data || [];

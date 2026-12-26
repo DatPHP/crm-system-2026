@@ -35,14 +35,25 @@ test.describe("Products", () => {
     await page.waitForLoadState("networkidle");
 
     const searchInput = page.locator('input[placeholder*="Search"]');
-    await searchInput.waitFor({ state: "visible", timeout: 5000 });
+    await searchInput.waitFor({ state: "visible", timeout: 15000 });
+
+    const searchResponse = page.waitForResponse(
+      (res) => {
+        if (res.request().method() !== "GET") return false;
+        const url = new URL(res.url());
+        return (
+          url.pathname.endsWith("/api/products") &&
+          url.searchParams.get("search") === "iphone"
+        );
+      },
+      { timeout: 20000 },
+    );
 
     await searchInput.fill("iphone");
-    await page.waitForTimeout(600);
-    await page.waitForLoadState("networkidle");
+    await searchResponse;
 
     // Table vẫn render
-    await expect(page.locator("table")).toBeVisible();
+    await expect(page.locator("table")).toBeVisible({ timeout: 10000 });
   });
 
   test("should show pagination or empty/data state", async ({ page }) => {

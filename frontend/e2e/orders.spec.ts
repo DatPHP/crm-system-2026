@@ -50,14 +50,25 @@ test.describe("Orders", () => {
     await page.waitForLoadState("networkidle");
 
     const searchInput = page.locator('input[placeholder*="Search"]');
-    await searchInput.waitFor({ state: "visible", timeout: 5000 });
+    await searchInput.waitFor({ state: "visible", timeout: 15000 });
+
+    const searchResponse = page.waitForResponse(
+      (res) => {
+        if (res.request().method() !== "GET") return false;
+        const url = new URL(res.url());
+        return (
+          url.pathname.endsWith("/api/orders") &&
+          url.searchParams.get("search") === "ORD-"
+        );
+      },
+      { timeout: 20000 },
+    );
 
     await searchInput.fill("ORD-");
-    await page.waitForTimeout(600); // debounce 400ms + buffer
-    await page.waitForLoadState("networkidle");
+    await searchResponse;
 
     // Table vẫn visible
-    await expect(page.locator("table")).toBeVisible();
+    await expect(page.locator("table")).toBeVisible({ timeout: 10000 });
   });
 
   test("should clear search and restore full list", async ({ page }) => {
@@ -65,25 +76,36 @@ test.describe("Orders", () => {
     await page.waitForLoadState("networkidle");
 
     const searchInput = page.locator('input[placeholder*="Search"]');
-    await searchInput.fill("ORD-XXXXXX-999"); // search không có kết quả
-    await page.waitForTimeout(600);
+    await searchInput.waitFor({ state: "visible", timeout: 15000 });
 
-    // Clear search
+    const searchResponse = page.waitForResponse(
+      (res) => {
+        if (res.request().method() !== "GET") return false;
+        const url = new URL(res.url());
+        return (
+          url.pathname.endsWith("/api/orders") &&
+          url.searchParams.get("search") === "ORD-XXXXXX-999"
+        );
+      },
+      { timeout: 20000 },
+    );
+
+    await searchInput.fill("ORD-XXXXXX-999"); // search không có kết quả
+    await searchResponse;
+
+    // Clear search (có thể lấy lại từ cache TanStack Query nên không bắt buộc waitForResponse)
     await searchInput.clear();
-    await page.waitForTimeout(600);
-    await page.waitForLoadState("networkidle");
 
     // Table vẫn hiện
-    await expect(page.locator("table")).toBeVisible();
+    await expect(page.locator("table")).toBeVisible({ timeout: 10000 });
   });
 
   test("should show order detail or empty state", async ({ page }) => {
     await page.goto("/orders");
     await page.waitForLoadState("networkidle");
-    await page.waitForTimeout(1000);
+    await expect(page.locator("table")).toBeVisible({ timeout: 15000 });
 
     const viewBtns = page.locator('button[title="View detail"]');
-    const emptyText = page.locator("text=No orders yet");
 
     const hasOrders = await viewBtns
       .first()
@@ -91,14 +113,22 @@ test.describe("Orders", () => {
       .catch(() => false);
 
     if (hasOrders) {
-      await viewBtns.first().click();
-      await page.waitForLoadState("networkidle");
+      const detailResponse = page.waitForResponse(
+        (res) => {
+          if (res.request().method() !== "GET") return false;
+          const url = new URL(res.url());
+          return /\/api\/orders\/\d+$/.test(url.pathname);
+        },
+        { timeout: 20000 },
+      );
+
+      await Promise.all([detailResponse, viewBtns.first().click()]);
 
       // Dùng selector cụ thể hơn — tránh strict mode violation
       // OrderDetailPage có h2 "Customer" trong section riêng
       await expect(
         page.locator("h2").filter({ hasText: "Customer" }),
-      ).toBeVisible({ timeout: 5000 });
+      ).toBeVisible({ timeout: 10000 });
 
       await expect(
         page.locator("h2").filter({ hasText: "Order Items" }),
