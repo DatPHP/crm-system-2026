@@ -19,6 +19,7 @@ const mockPrismaService = {
   product: {
     findMany: jest.fn(),
     findUnique: jest.fn(),
+    findFirst: jest.fn(),
     create: jest.fn(),
     update: jest.fn(),
     delete: jest.fn(),
@@ -114,7 +115,7 @@ describe('ProductsService', () => {
     };
 
     it('should create product successfully', async () => {
-      mockPrismaService.product.findUnique.mockResolvedValue(null); // SKU chưa tồn tại
+      mockPrismaService.product.findFirst.mockResolvedValue(null); // SKU chưa tồn tại trong tenant
       mockPrismaService.product.create.mockResolvedValue(mockProduct);
 
       const result = await service.create(createDto);
@@ -128,7 +129,7 @@ describe('ProductsService', () => {
     });
 
     it('should throw ConflictException if SKU exists', async () => {
-      mockPrismaService.product.findUnique.mockResolvedValue(mockProduct);
+      mockPrismaService.product.findFirst.mockResolvedValue(mockProduct);
 
       await expect(service.create(createDto)).rejects.toThrow(
         ConflictException,

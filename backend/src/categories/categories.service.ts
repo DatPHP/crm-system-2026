@@ -67,7 +67,7 @@ export class CategoriesService {
     const slug = dto.slug || this.generateSlug(dto.name);
 
     // Kiểm tra slug unique
-    const existing = await this.prisma.category.findUnique({ where: { slug } });
+    const existing = await this.prisma.category.findFirst({ where: { slug } });
     if (existing) throw new ConflictException('Slug already exists');
 
     const newCategory = await this.prisma.category.create({

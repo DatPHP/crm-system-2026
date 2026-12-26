@@ -13,17 +13,67 @@ enum Role {
   STAFF
 }
 
-// ==================== USERS ====================
-model User {
+// ─────────────────────────────────────────────────────────────────────────────
+// MULTI-TENANCY (Phase C) — cô lập theo hàng (row-level).
+//
+// Mọi bảng nghiệp vụ có cột tenantId. Prisma Client Extension
+// (src/prisma/tenant.extension.ts) tự thêm `where: { tenantId }` vào mọi query
+// và tự gán tenantId khi tạo mới, lấy từ TenantContext (AsyncLocalStorage).
+//
+// DEFAULT của tenantId đọc biến session `app.tenant_id`. Ứng dụng KHÔNG set
+// biến này, nên nếu có câu INSERT nào lọt khỏi extension, DEFAULT trả về NULL
+// → vi phạm NOT NULL → INSERT thất bại (fail-closed) thay vì ghi nhầm tenant.
+// Đây cũng là bước đệm cho PostgreSQL Row-Level Security về sau.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ==================== TENANTS ====================
+model Tenant {
   id        Int      @id @default(autoincrement())
   name      String
-  email     String   @unique
-  password  String
-  role      Role     @default(STAFF) // đăng ký công khai chỉ được STAFF; ADMIN phải do SUPER_ADMIN cấp
-  avatar    String?
+  slug      String   @unique
+  plan      String   @default("FREE") // FREE | PRO | ENTERPRISE
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  users         User[]
+  products      Product[]
+  customers     Customer[]
+  orders        Order[]
+  categories    Category[]
+  auditLogs     AuditLog[]
+  notifications Notification[]
+  sequences     TenantSequence[]
+
+  @@map("tenants")
+}
+
+// Bộ đếm theo tenant (mã đơn hàng, ...). Tăng nguyên tử bằng
+// INSERT ... ON CONFLICT DO UPDATE ... RETURNING → không trùng khi 2 request đồng thời.
+model TenantSequence {
+  tenantId Int
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name     String // "order"
+  value    Int    @default(0)
+
+  @@id([tenantId, name])
+  @@map("tenant_sequences")
+}
+
+// ==================== USERS ====================
+model User {
+  id              Int      @id @default(autoincrement())
+  tenantId        Int      @default(dbgenerated("(NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::integer"))
+  tenant          Tenant   @relation(fields: [tenantId], references: [id])
+  name            String
+  email           String   @unique // unique toàn cục: đăng nhập không cần chọn công ty
+  password        String
+  role            Role     @default(STAFF) // vai trò TRONG tenant; ADMIN phải do SUPER_ADMIN cấp
+  isPlatformAdmin Boolean  @default(false) // cấp nền tảng — quản lý mọi tenant
+  avatar          String?
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
 
   orders             Order[]             @relation("CreatedByUser")
   orderHistories     OrderHistory[]      @relation("HistoryByUser")
@@ -31,12 +81,15 @@ model User {
   passwordResetToken PasswordResetToken?
   notifications      Notification[]
 
+  @@index([tenantId])
   @@map("users")
 }
 
 // ==================== CUSTOMERS ====================
 model Customer {
   id        Int      @id @default(autoincrement())
+  tenantId  Int      @default(dbgenerated("(NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::integer"))
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
   fullName  String
   email     String?
   phone     String?
@@ -48,14 +101,17 @@ model Customer {
   // Relations
   orders Order[]
 
+  @@index([tenantId])
   @@map("customers")
 }
 
 // ==================== CATEGORIES ====================
 model Category {
   id          Int      @id @default(autoincrement())
+  tenantId    Int      @default(dbgenerated("(NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::integer"))
+  tenant      Tenant   @relation(fields: [tenantId], references: [id])
   name        String
-  slug        String   @unique
+  slug        String
   description String?
   createdAt   DateTime @default(now())
 
@@ -67,14 +123,18 @@ model Category {
   // Relations
   products Product[]
 
+  @@unique([tenantId, slug]) // slug chỉ unique trong một công ty
+  @@index([tenantId])
   @@map("categories")
 }
 
 // ==================== PRODUCTS ====================
 model Product {
   id          Int     @id @default(autoincrement())
+  tenantId    Int     @default(dbgenerated("(NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::integer"))
+  tenant      Tenant  @relation(fields: [tenantId], references: [id])
   title       String
-  sku         String  @unique
+  sku         String
   description String?
 
   // Image fields
@@ -93,13 +153,17 @@ model Product {
   category   Category    @relation(fields: [categoryId], references: [id])
   orderItems OrderItem[]
 
+  @@unique([tenantId, sku]) // cùng SKU được phép ở hai công ty khác nhau
+  @@index([tenantId])
   @@map("products")
 }
 
 // ==================== ORDERS ====================
 model Order {
   id         Int         @id @default(autoincrement())
-  orderCode  String      @unique
+  tenantId   Int         @default(dbgenerated("(NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::integer"))
+  tenant     Tenant      @relation(fields: [tenantId], references: [id])
+  orderCode  String
   totalPrice Decimal     @db.Decimal(10, 2)
   status     OrderStatus @default(PENDING)
   createdAt  DateTime    @default(now())
@@ -115,6 +179,8 @@ model Order {
   orderItems     OrderItem[]
   orderHistories OrderHistory[]
 
+  @@unique([tenantId, orderCode]) // mỗi công ty có dãy mã đơn riêng
+  @@index([tenantId])
   @@map("orders")
 }
 
@@ -126,6 +192,7 @@ enum OrderStatus {
 }
 
 // ==================== ORDER ITEMS ====================
+// Không có tenantId: luôn truy cập qua Order (đã lọc theo tenant).
 model OrderItem {
   id        Int     @id @default(autoincrement())
   quantity  Int
@@ -143,6 +210,7 @@ model OrderItem {
 }
 
 // ==================== ORDER HISTORY ====================
+// Không có tenantId: luôn truy cập qua Order (đã lọc theo tenant).
 model OrderHistory {
   id          Int      @id @default(autoincrement())
   action      String // ORDER_CREATED, ORDER_CANCELLED, etc.
@@ -160,11 +228,14 @@ model OrderHistory {
 }
 
 // ==================== REFRESH TOKENS ====================
+// Không lọc tự động (tra theo token trước khi biết tenant), nhưng lưu tenantId
+// lúc cấp để refresh từ chối nếu user đã bị chuyển tenant.
 model RefreshToken {
   id        Int      @id @default(autoincrement())
   token     String   @unique
   userId    Int
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenantId  Int?
   expiresAt DateTime
   createdAt DateTime @default(now())
 
@@ -185,6 +256,8 @@ model PasswordResetToken {
 
 model Notification {
   id        Int      @id @default(autoincrement())
+  tenantId  Int      @default(dbgenerated("(NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::integer"))
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
   title     String
   message   String
   type      String // order_created, order_paid, order_completed, order_cancelled
@@ -195,13 +268,16 @@ model Notification {
   userId Int
   user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  @@index([tenantId])
   @@map("notifications")
 }
 
 model AuditLog {
   id        Int      @id @default(autoincrement())
+  tenantId  Int      @default(dbgenerated("(NULLIF(current_setting('app.tenant_id'::text, true), ''::text))::integer"))
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
   action    String // CREATE | UPDATE | DELETE
-  entity    String // Order | Product | Customer | Category | User
+  entity    String // Order | Product | Customer | Category | User | Tenant
   entityId  Int?
   before    Json?
   after     Json?
@@ -213,6 +289,7 @@ model AuditLog {
   userName String
   userRole String
 
+  @@index([tenantId, createdAt])
   @@index([entity, entityId])
   @@index([userId])
   @@index([createdAt])

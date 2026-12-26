@@ -77,7 +77,7 @@ export class ProductsService {
 
   async create(dto: CreateProductDto) {
     // Kiểm tra SKU unique
-    const existing = await this.prisma.product.findUnique({
+    const existing = await this.prisma.product.findFirst({
       where: { sku: dto.sku },
     });
     if (existing) throw new ConflictException('SKU already exists');

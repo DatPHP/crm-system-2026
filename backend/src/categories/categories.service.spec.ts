@@ -8,6 +8,7 @@ const mockPrisma = {
   category: {
     findMany: jest.fn(),
     findUnique: jest.fn(),
+    findFirst: jest.fn(),
     create: jest.fn(),
     update: jest.fn(),
     delete: jest.fn(),
@@ -73,7 +74,7 @@ describe('CategoriesService', () => {
 
   describe('create()', () => {
     it('generates a slug from the name', async () => {
-      mockPrisma.category.findUnique.mockResolvedValue(null);
+      mockPrisma.category.findFirst.mockResolvedValue(null);
       mockPrisma.category.create.mockResolvedValue(category);
 
       await service.create({ name: 'Smart Phones & Tablets!' });
@@ -85,19 +86,19 @@ describe('CategoriesService', () => {
     });
 
     it('uses the provided slug and invalidates the parent', async () => {
-      mockPrisma.category.findUnique.mockResolvedValue(null);
+      mockPrisma.category.findFirst.mockResolvedValue(null);
       mockPrisma.category.create.mockResolvedValue(category);
 
       await service.create({ name: 'Phones', slug: 'custom', parentId: 5 });
 
-      expect(mockPrisma.category.findUnique).toHaveBeenCalledWith({
+      expect(mockPrisma.category.findFirst).toHaveBeenCalledWith({
         where: { slug: 'custom' },
       });
       expect(mockCache.del).toHaveBeenCalledWith('categories:5');
     });
 
     it('throws ConflictException when slug exists', async () => {
-      mockPrisma.category.findUnique.mockResolvedValue(category);
+      mockPrisma.category.findFirst.mockResolvedValue(category);
       await expect(service.create({ name: 'Phones' })).rejects.toThrow(
         ConflictException,
       );
