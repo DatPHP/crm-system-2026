@@ -1,5 +1,22 @@
 -- Phase C · Bước 3/3: bắt buộc tenantId + đổi ràng buộc unique sang theo tenant.
 
+-- Bắt kịp (idempotent): khi deploy, instance cũ vẫn phục vụ request trong lúc
+-- migrate chạy → có thể vừa ghi dòng mới (không có tenantId) sau bước 2.
+-- Gán nốt các dòng đó vào Default Company và đẩy bộ đếm mã đơn vượt mã lớn nhất.
+UPDATE "users"          SET "tenantId" = (SELECT "id" FROM "tenants" WHERE "slug" = 'default-company') WHERE "tenantId" IS NULL;
+UPDATE "customers"      SET "tenantId" = (SELECT "id" FROM "tenants" WHERE "slug" = 'default-company') WHERE "tenantId" IS NULL;
+UPDATE "categories"     SET "tenantId" = (SELECT "id" FROM "tenants" WHERE "slug" = 'default-company') WHERE "tenantId" IS NULL;
+UPDATE "products"       SET "tenantId" = (SELECT "id" FROM "tenants" WHERE "slug" = 'default-company') WHERE "tenantId" IS NULL;
+UPDATE "orders"         SET "tenantId" = (SELECT "id" FROM "tenants" WHERE "slug" = 'default-company') WHERE "tenantId" IS NULL;
+UPDATE "notifications"  SET "tenantId" = (SELECT "id" FROM "tenants" WHERE "slug" = 'default-company') WHERE "tenantId" IS NULL;
+UPDATE "audit_logs"     SET "tenantId" = (SELECT "id" FROM "tenants" WHERE "slug" = 'default-company') WHERE "tenantId" IS NULL;
+UPDATE "refresh_tokens" SET "tenantId" = u."tenantId" FROM "users" u WHERE u."id" = "refresh_tokens"."userId" AND "refresh_tokens"."tenantId" IS NULL;
+UPDATE "tenant_sequences" s SET "value" = GREATEST(s."value",
+    (SELECT COUNT(*) FROM "orders" o WHERE o."tenantId" = s."tenantId"),
+    (SELECT COALESCE(MAX(CAST(substring(o."orderCode" from '-([0-9]+)$') AS INTEGER)), 0)
+       FROM "orders" o WHERE o."tenantId" = s."tenantId"))
+WHERE s."name" = 'order';
+
 -- Chốt an toàn: dừng hẳn nếu còn dòng chưa được backfill.
 DO $$
 BEGIN

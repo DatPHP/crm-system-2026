@@ -121,6 +121,7 @@ Our tech stack is carefully chosen to ensure scalability, type safety, and an ex
 
 | Feature                               | Description                                                                                                                     |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 🏢 **Multi-Tenancy (SaaS)**           | Many companies on one deployment with row-level isolation: tenant-scoped Prisma extension, tenant-prefixed cache, per-company WebSocket rooms, per-company order numbers, team & platform admin |
 | 🛡️ **Error Tracking**                 | Sentry integration on both frontend and backend for real-time error tracking and performance profiling                          |
 | 🕵️ **Audit Logs**                     | Detailed tracking of all entity mutations (create/update/delete) with before/after state capture                                |
 | 🔐 **JWT Auth + RBAC**                | Access/refresh token flow. Three roles: `SUPER_ADMIN`, `ADMIN`, `STAFF`                                                         |
@@ -130,7 +131,7 @@ Our tech stack is carefully chosen to ensure scalability, type safety, and an ex
 | 📊 **Analytics Dashboard**            | Real-time stats: total orders, products, customers, revenue, recent orders, orders-by-status                                    |
 | 🔔 **Persistent Notification System** | DB-backed per-user notifications for every order lifecycle event; bell icon with unread badge, mark-as-read, delete, clear-read |
 | 🌗 **Dark / Light Mode**              | One-click theme toggle persisted to `localStorage`; respects `prefers-color-scheme` on first load                               |
-| 🔴 **Real-Time WebSocket**            | Socket.io pushes live `order:created`, `order:updated`, `dashboard:updated`, and `notification` events to all connected clients |
+| 🔴 **Real-Time WebSocket**            | Socket.io (JWT handshake) pushes live `order:created`, `order:updated`, `dashboard:updated`, and `notification` events to the users of the same company |
 | ⚡ **Redis Caching**                  | Upstash Redis reduces DB load on hot read paths with configurable TTL per resource                                              |
 | 📤 **Export Reports**                 | Download orders/products as Excel (`.xlsx`) or PDF                                                                              |
 | 📧 **Transactional Email**            | Order confirmation & status-update emails sent via Resend                                                                       |
@@ -264,10 +265,13 @@ export class EventsGateway
 
 | Event               | Direction            | Payload                                                              | Triggered by                                                     |
 | ------------------- | -------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `order:created`     | Server → All clients | `{ id, orderCode, totalPrice, customerName, timestamp }`             | `POST /api/orders`                                               |
-| `order:updated`     | Server → All clients | `{ id, orderCode, status, timestamp }`                               | `PATCH /api/orders/:id` (status change)                          |
-| `dashboard:updated` | Server → All clients | `{ totalOrders, totalProducts, totalCustomers, revenue, timestamp }` | Dashboard data change                                            |
-| `notification`      | Server → All clients | `{ message, type, timestamp }`                                       | `POST /api/orders` and `PATCH /api/orders/:id` (transient toast) |
+| `order:created`     | Server → company room | `{ id, orderCode, totalPrice, customerName, timestamp }`             | `POST /api/orders`                                               |
+| `order:updated`     | Server → company room | `{ id, orderCode, status, timestamp }`                               | `PATCH /api/orders/:id` (status change)                          |
+| `dashboard:updated` | Server → company room | `{ totalOrders, totalProducts, totalCustomers, revenue, timestamp }` | Dashboard data change                                            |
+| `notification`      | Server → company room | `{ message, type, timestamp }`                                       | `POST /api/orders` and `PATCH /api/orders/:id` (transient toast) |
+| `auth:error`        | Server → that socket  | `{ message }`                                                        | Handshake without a valid token / locked user / suspended company |
+
+> Every socket must authenticate in the handshake (`io(url, { auth: { token } })`). It joins `tenant:{tenantId}` and `user:{userId}`; the server never broadcasts to all clients.
 
 ### Frontend: hooks & components
 
@@ -561,6 +565,8 @@ static readonly TTL = {
 | **Categories** | `categories:all`, `categories:<id>`             | 30 min | Category / product mutation       |
 | **Customers**  | `customers:*`                                   | 5 min  | Customer create / update / delete |
 
+> **Tenant-scoped keys:** services use logical keys (`orders:*`, `dashboard:summary`); `CacheService` stores them as `{CACHE_NAMESPACE:}t:{tenantId}:<key>`, and `delPattern` only ever matches the current company's keys. With no tenant in context the cache is skipped.
+>
 > **Graceful degradation:** If `UPSTASH_REDIS_REST_URL` or `UPSTASH_REDIS_REST_TOKEN` are not set, `CacheService` silently disables itself — the application continues to work normally without caching.
 
 ---
@@ -587,7 +593,57 @@ remove(@Param('id') id: string) {
 }
 ```
 
-> **Notifications are role-scoped:** `NotificationsService.createForAllAdmins()` queries `users` filtered by `role: { in: ['ADMIN', 'SUPER_ADMIN'] }` and `isActive: true`, so `STAFF` users never receive admin-level notifications.
+> **Notifications are role-scoped:** `NotificationsService.createForAllAdmins()` queries `users` filtered by `role: { in: ['ADMIN', 'SUPER_ADMIN'] }` and `isActive: true` — within the current company only — so `STAFF` users never receive admin-level notifications.
+
+Roles are **per company**: the `SUPER_ADMIN` is the owner of one company. Operating the whole platform is a separate flag, `users.isPlatformAdmin` (see below).
+
+---
+
+## 🏢 Multi-Tenancy (Phase C)
+
+One deployment serves many companies (tenants). Every business row carries a `tenantId`; existing data was migrated into **Default Company** (the demo account lives there).
+
+### How isolation is enforced
+
+| Layer | Mechanism |
+| --- | --- |
+| Request context | `nestjs-cls` (AsyncLocalStorage). `JwtStrategy` reloads the user + tenant on every request, rejects locked users / suspended companies (403 with `code`), then sets the tenant for the request. |
+| Database | Prisma `$extends` extension (`src/prisma/tenant.extension.ts`) adds `where.tenantId` to every read/update/delete and stamps `tenantId` on every create for `User, Customer, Category, Product, Order, Notification, AuditLog`. No tenant in context → the query throws (fail closed). The column default is `current_setting('app.tenant_id')`, which the app never sets, so a raw unscoped `INSERT` fails with `NOT NULL`. |
+| Foreign keys from the client | `customerId`, `productId`, `categoryId`, `parentId` are looked up through the scoped client before writing → another company's id is a 404. |
+| Uniqueness | `@@unique([tenantId, sku])`, `@@unique([tenantId, slug])`, `@@unique([tenantId, orderCode])`; user e-mail stays globally unique (login does not ask for a company). |
+| Order numbers | `tenant_sequences` row per company, incremented atomically inside the order transaction (`ORD-YYYYMMDD-NNN`, no `count()` race). Stock is decremented conditionally, so concurrent orders cannot oversell. |
+| Cache | Keys prefixed `t:{tenantId}:` inside `CacheService`. |
+| WebSocket | JWT handshake, rooms `tenant:{id}` / `user:{id}`; locking a user or suspending a company disconnects their sockets. |
+| Audit log | Written with the request's tenant; passwords / tokens / secrets are redacted. A company's `SUPER_ADMIN` sees only its own logs. |
+| Files & e-mail | Cloudinary folders `crm/{tenantId}/products|avatars`; customer e-mails are branded with the company name and HTML-escaped. |
+| Frontend | React Query cache is cleared on login/logout; 403 `TENANT_SUSPENDED` / `USER_DEACTIVATED` wipes the session and shows the reason on the login page. |
+
+### Accounts and roles
+
+- **`POST /api/auth/register-company`** creates a company and its owner (`SUPER_ADMIN`) in one transaction. The old `/api/auth/register` returns **410** — nobody can self-join an existing company.
+- **Team** (`/team`, `GET/POST /api/users`, `PATCH /api/users/:id/status`): the owner adds `ADMIN`/`STAFF`, an `ADMIN` adds only `STAFF`; nobody can lock themselves or the owner; locking revokes refresh tokens immediately.
+- **Platform admin** (`/platform`, `GET /api/platform/tenants`, `PATCH /api/platform/tenants/:id/status`): lists companies with counts and suspends / reactivates them (never your own). The flag is granted only from the command line:
+
+```bash
+cd backend
+npm run platform:admin -- owner@example.com            # grant
+npm run platform:admin -- owner@example.com --revoke   # revoke
+```
+
+> Do not grant it to the public demo account.
+
+### Migration (already applied in production)
+
+Three migrations run by `prisma migrate deploy` (part of `npm run start:prod`): add nullable `tenantId` columns → backfill **Default Company** → make `tenantId` required and switch to tenant-compound unique indexes. `npm run db:tenant-check` verifies that no row is left without a tenant.
+
+### Tests
+
+- Unit tests mock `TenantContext` with `createTenantContextMock()` (`src/tenant/tenant-context.mock.ts`).
+- `npm run test:e2e` runs two-company isolation tests over **real HTTP + WebSocket + PostgreSQL** (cross-company GET/PATCH/DELETE → 404, foreign ids rejected, dashboards/notifications/audit/sockets never cross, same SKU allowed across companies only, suspension). They only run when `DATABASE_URL` points at a non-`public` schema; CI runs them against a Postgres service container.
+
+### ⚠️ Known limitation
+
+Isolation is **row-level in application code**. It is only as correct as that code: a raw SQL query, a nested Prisma write that bypasses the extension, or a forgotten foreign-key check could leak data. The automated isolation tests guard the known paths. A planned hardening step is **PostgreSQL Row-Level Security** (policies on `tenantId = current_setting('app.tenant_id')`, set per transaction) as a second, database-enforced line of defence.
 
 ---
 
@@ -891,7 +947,7 @@ crm-system/
 │   │   │   ├── OrderDetailPage.tsx   # Order detail, status change, history timeline
 │   │   │   ├── ProfilePage.tsx       # Avatar upload, name edit, password change
 │   │   │   ├── LoginPage.tsx         # Email/password login
-│   │   │   ├── RegisterPage.tsx      # Account registration
+│   │   │   ├── RegisterPage.tsx      # Register a new company (tenant + owner)
 │   │   │   ├── ForgotPasswordPage.tsx  # Request password reset email
 │   │   │   └── ResetPasswordPage.tsx   # Token-based password reset
 │   │   │
@@ -1023,6 +1079,8 @@ FRONTEND_URL="http://localhost:5173"
 # Upstash Redis (optional — caching is disabled gracefully if omitted)
 UPSTASH_REDIS_REST_URL="https://<your-db>.upstash.io"
 UPSTASH_REDIS_REST_TOKEN="your_upstash_token"
+# Optional prefix so local/staging can share a Redis with production safely
+CACHE_NAMESPACE="local"
 ```
 
 > **Note:** `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` are **optional**. If omitted, `CacheService` logs a warning and the app runs normally without caching.
@@ -1073,6 +1131,13 @@ cd backend && npm test
 
 # Backend unit tests with coverage
 cd backend && npm run test:cov
+
+# Two-company isolation tests (real DB — use a NON-public schema!)
+cd backend && DATABASE_URL="postgresql://...&schema=crm_test" npx prisma migrate deploy
+cd backend && DATABASE_URL="postgresql://...&schema=crm_test" npm run test:e2e
+
+# Frontend unit tests
+cd frontend && npm test
 
 # Frontend E2E tests (requires a running app)
 cd frontend && npm run test:e2e

@@ -1,29 +1,39 @@
-import { Test, TestingModule } from '@nestjs/testing';
-import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
-import { App } from 'supertest/types';
-import { AppModule } from './../src/app.module';
+import { AppModule } from '../src/app.module';
+import { configureApp } from '../src/app.setup';
+import { describeWithTestDb } from './helpers/test-db';
 
-describe('AppController (e2e)', () => {
-  let app: INestApplication<App>;
+describeWithTestDb('App smoke (e2e)', () => {
+  let app: NestExpressApplication;
 
-  beforeEach(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
+  beforeAll(async () => {
+    process.env.THROTTLE_DISABLED = 'true';
+    const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
-
-    app = moduleFixture.createNestApplication();
+    app = moduleRef.createNestApplication<NestExpressApplication>();
+    configureApp(app);
     await app.init();
   });
 
-  it('/ (GET)', () => {
-    return request(app.getHttpServer())
-      .get('/')
-      .expect(200)
-      .expect('Hello World!');
+  afterAll(async () => {
+    await app?.close();
   });
 
-  afterEach(async () => {
-    await app.close();
-  });
+  it('protected routes need a token', () =>
+    request(app.getHttpServer()).get('/api/customers').expect(401));
+
+  it('the legacy self-register endpoint is gone (410)', () =>
+    request(app.getHttpServer())
+      .post('/api/auth/register')
+      .send({ name: 'x', email: 'x@test.local', password: 'password123' })
+      .expect(410));
+
+  it('unknown body fields are rejected by the global ValidationPipe', () =>
+    request(app.getHttpServer())
+      .post('/api/auth/login')
+      .send({ email: 'a@b.c', password: 'password123', tenantId: 1 })
+      .expect(400));
 });
