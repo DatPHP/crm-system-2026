@@ -30,3 +30,6 @@ dist-ssr
 /playwright/.cache/
 /playwright/.auth/
 e2e/.auth/
+
+# Vitest coverage
+coverage

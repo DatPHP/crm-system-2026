@@ -41,7 +41,7 @@ jobs:
           retention-days: 7
 
   frontend-build:
-    name: 🏗️ Frontend Build
+    name: 🏗️ Frontend Test & Build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -50,15 +50,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Run unit tests
+        run: npm run test:cov
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-coverage
+          path: frontend/coverage
+          retention-days: 7
 
       - name: Type check + Build
         run: npm run build
@@ -110,7 +120,8 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
           echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Backend Unit Tests | ✅ 30 passed |" >> $GITHUB_STEP_SUMMARY
+          echo "| Backend Unit Tests | ✅ Passed |" >> $GITHUB_STEP_SUMMARY
+          echo "| Frontend Unit Tests | ✅ Passed |" >> $GITHUB_STEP_SUMMARY
           echo "| Frontend Build | ✅ Passed |" >> $GITHUB_STEP_SUMMARY
           echo "| Docker Build | ✅ Passed |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
