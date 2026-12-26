@@ -2,6 +2,9 @@ import {
   Controller,
   Get,
   Patch,
+  Post,
+  Param,
+  ParseIntPipe,
   Body,
   UseGuards,
   UploadedFile,
@@ -16,28 +19,33 @@ import {
   ApiBody,
 } from '@nestjs/swagger';
 import { UsersService } from './users.service';
+import type { Actor } from './users.service';
 import { JwtAuthGuard } from '../guards/jwt.guard';
 import { CurrentUser } from '../decorators/current-user.decorator';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
-import { v2 as cloudinary } from 'cloudinary';
+import { InviteUserDto } from './dto/invite-user.dto';
+import { UpdateMemberStatusDto } from './dto/update-member-status.dto';
+import { RolesGuard } from '../guards/roles.guard';
+import { Roles } from '../decorators/roles.decorator';
+import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
 
 @ApiTags('Users')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('users')
 export class UsersController {
   constructor(private usersService: UsersService) {}
 
   @Get('profile')
   @ApiOperation({ summary: 'Get current user profile' })
-  getProfile(@CurrentUser() user: any) {
+  getProfile(@CurrentUser() user: Actor) {
     return this.usersService.getProfile(user.id);
   }
 
   @Patch('profile')
   @ApiOperation({ summary: 'Update name' })
-  updateProfile(@CurrentUser() user: any, @Body() dto: UpdateProfileDto) {
+  updateProfile(@CurrentUser() user: Actor, @Body() dto: UpdateProfileDto) {
     return this.usersService.updateProfile(user.id, dto);
   }
 
@@ -54,15 +62,18 @@ export class UsersController {
     FileInterceptor('file', { limits: { fileSize: 3 * 1024 * 1024 } }),
   )
   async updateAvatar(
-    @CurrentUser() user: any,
+    @CurrentUser() user: Actor,
     @UploadedFile() file: Express.Multer.File,
   ) {
     // Upload lên Cloudinary
-    const result = await new Promise<any>((resolve, reject) => {
+    const result = await new Promise<UploadApiResponse>((resolve, reject) => {
       cloudinary.uploader
         .upload_stream(
           { folder: 'crm-avatars', width: 200, height: 200, crop: 'fill' },
-          (error, result) => (error ? reject(error) : resolve(result)),
+          (error, result) =>
+            error || !result
+              ? reject(new Error(error?.message ?? 'Upload failed'))
+              : resolve(result),
         )
         .end(file.buffer);
     });
@@ -72,7 +83,36 @@ export class UsersController {
 
   @Patch('password')
   @ApiOperation({ summary: 'Change password' })
-  changePassword(@CurrentUser() user: any, @Body() dto: ChangePasswordDto) {
+  changePassword(@CurrentUser() user: Actor, @Body() dto: ChangePasswordDto) {
     return this.usersService.changePassword(user.id, dto);
+  }
+
+  // ─── TEAM MEMBERS (trong tenant hiện tại) ─────────
+  @Get()
+  @Roles('ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'List members of my company' })
+  listMembers() {
+    return this.usersService.listMembers();
+  }
+
+  @Post()
+  @Roles('ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({
+    summary:
+      'Invite (create) a member in my company — ADMIN may only add STAFF',
+  })
+  inviteMember(@Body() dto: InviteUserDto, @CurrentUser() user: Actor) {
+    return this.usersService.inviteMember(dto, user);
+  }
+
+  @Patch(':id/status')
+  @Roles('ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Activate / deactivate a member of my company' })
+  setMemberStatus(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdateMemberStatusDto,
+    @CurrentUser() user: Actor,
+  ) {
+    return this.usersService.setMemberStatus(id, dto.isActive, user);
   }
 }

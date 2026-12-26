@@ -1,7 +1,16 @@
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access -- jest matchers (expect.any/objectContaining) and mock.calls are typed any */
 import { Test, TestingModule } from '@nestjs/testing';
 import { UsersService } from './users.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { NotFoundException, UnauthorizedException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { TenantContext } from '../tenant/tenant-context.service';
+import { createTenantContextMock } from '../tenant/tenant-context.mock';
+import { MailService } from '../mail/mail.service';
 import * as bcrypt from 'bcrypt';
 
 jest.mock('bcrypt', () => ({
@@ -24,19 +33,28 @@ const mockUser = {
 const mockPrismaService = {
   user: {
     findUnique: jest.fn(),
+    findFirst: jest.fn(),
+    findMany: jest.fn(),
     create: jest.fn(),
     update: jest.fn(),
   },
+  refreshToken: { deleteMany: jest.fn() },
 };
+
+const mockMail = { sendWelcomeEmail: jest.fn().mockResolvedValue(undefined) };
 
 describe('UsersService', () => {
   let service: UsersService;
+  let tenantContext: ReturnType<typeof createTenantContextMock>;
 
   beforeEach(async () => {
+    tenantContext = createTenantContextMock(1);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         UsersService,
         { provide: PrismaService, useValue: mockPrismaService },
+        { provide: TenantContext, useValue: tenantContext },
+        { provide: MailService, useValue: mockMail },
       ],
     }).compile();
 
@@ -84,24 +102,6 @@ describe('UsersService', () => {
     });
   });
 
-  describe('create()', () => {
-    it('should create a new user', async () => {
-      const data = {
-        name: 'John Doe',
-        email: 'john@example.com',
-        password: 'password123',
-      };
-      mockPrismaService.user.create.mockResolvedValue(mockUser);
-
-      const result = await service.create(data);
-      expect(result).toEqual(mockUser);
-      // Đăng ký luôn tạo STAFF, không bao giờ ADMIN
-      expect(mockPrismaService.user.create).toHaveBeenCalledWith({
-        data: { ...data, role: 'STAFF' },
-      });
-    });
-  });
-
   describe('getProfile()', () => {
     it('should return user profile if found', async () => {
       const profileUser = {
@@ -126,7 +126,9 @@ describe('UsersService', () => {
           role: true,
           avatar: true,
           isActive: true,
+          isPlatformAdmin: true,
           createdAt: true,
+          tenant: { select: { id: true, name: true, slug: true, plan: true } },
         },
       });
     });
@@ -234,6 +236,148 @@ describe('UsersService', () => {
       await expect(service.changePassword(1, dto)).rejects.toThrow(
         UnauthorizedException,
       );
+    });
+  });
+  // ═══════════════ TEAM MEMBERS ═══════════════
+  describe('listMembers()', () => {
+    it('lists members (tenant filter is applied by the Prisma extension)', async () => {
+      mockPrismaService.user.findMany.mockResolvedValue([mockUser]);
+      await expect(service.listMembers()).resolves.toEqual([mockUser]);
+      const args = mockPrismaService.user.findMany.mock.calls[0][0] as {
+        select: Record<string, boolean>;
+      };
+      expect(args.select).not.toHaveProperty('password');
+    });
+  });
+
+  describe('inviteMember()', () => {
+    const dto = {
+      name: 'Staff One',
+      email: 'Staff@Acme.com',
+      password: 'password123',
+    };
+    const owner = { id: 1, role: 'SUPER_ADMIN', tenantName: 'Acme' };
+    const admin = { id: 2, role: 'ADMIN', tenantName: 'Acme' };
+
+    beforeEach(() => {
+      (bcrypt.hash as jest.Mock).mockResolvedValue('hashed');
+      mockPrismaService.user.findFirst.mockResolvedValue(null);
+      mockPrismaService.user.create.mockResolvedValue({
+        id: 10,
+        name: 'Staff One',
+        email: 'staff@acme.com',
+        role: 'STAFF',
+      });
+    });
+
+    it('creates a STAFF member by default, email normalised, password hashed', async () => {
+      await service.inviteMember(dto, owner);
+      expect(mockPrismaService.user.create).toHaveBeenCalledWith({
+        data: {
+          name: 'Staff One',
+          email: 'staff@acme.com',
+          password: 'hashed',
+          role: 'STAFF',
+        },
+        select: expect.any(Object),
+      });
+      expect(mockMail.sendWelcomeEmail).toHaveBeenCalledWith(
+        'Staff One',
+        'staff@acme.com',
+        'Acme',
+        'STAFF',
+      );
+    });
+
+    it('checks the email across ALL tenants via the controlled bypass', async () => {
+      mockPrismaService.user.findFirst.mockResolvedValue({ id: 99 });
+      await expect(service.inviteMember(dto, owner)).rejects.toThrow(
+        ConflictException,
+      );
+      expect(tenantContext.runWithoutTenant).toHaveBeenCalled();
+      expect(mockPrismaService.user.create).not.toHaveBeenCalled();
+    });
+
+    it('SUPER_ADMIN may invite an ADMIN', async () => {
+      await service.inviteMember({ ...dto, role: 'ADMIN' }, owner);
+      expect(mockPrismaService.user.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ role: 'ADMIN' }),
+        }),
+      );
+    });
+
+    it('ADMIN may only invite STAFF', async () => {
+      await expect(
+        service.inviteMember({ ...dto, role: 'ADMIN' }, admin),
+      ).rejects.toThrow(ForbiddenException);
+      await service.inviteMember(dto, admin);
+      expect(mockPrismaService.user.create).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('setMemberStatus()', () => {
+    const owner = { id: 1, role: 'SUPER_ADMIN' };
+    const admin = { id: 2, role: 'ADMIN' };
+
+    it('deactivates a member and revokes their refresh tokens', async () => {
+      mockPrismaService.user.findUnique.mockResolvedValue({
+        id: 5,
+        role: 'STAFF',
+      });
+      mockPrismaService.user.update.mockResolvedValue({ id: 5 });
+      await service.setMemberStatus(5, false, owner);
+      expect(mockPrismaService.user.update).toHaveBeenCalledWith({
+        where: { id: 5 },
+        data: { isActive: false },
+        select: expect.any(Object),
+      });
+      expect(mockPrismaService.refreshToken.deleteMany).toHaveBeenCalledWith({
+        where: { userId: 5 },
+      });
+    });
+
+    it('re-activating does not touch refresh tokens', async () => {
+      mockPrismaService.user.findUnique.mockResolvedValue({
+        id: 5,
+        role: 'STAFF',
+      });
+      await service.setMemberStatus(5, true, owner);
+      expect(mockPrismaService.refreshToken.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('404 for a user outside my tenant (filtered out by the extension)', async () => {
+      mockPrismaService.user.findUnique.mockResolvedValue(null);
+      await expect(service.setMemberStatus(77, false, owner)).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+
+    it('cannot change own status', async () => {
+      await expect(service.setMemberStatus(1, false, owner)).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('nobody can deactivate the company owner', async () => {
+      mockPrismaService.user.findUnique.mockResolvedValue({
+        id: 1,
+        role: 'SUPER_ADMIN',
+      });
+      await expect(service.setMemberStatus(1, false, admin)).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('ADMIN cannot deactivate another ADMIN', async () => {
+      mockPrismaService.user.findUnique.mockResolvedValue({
+        id: 3,
+        role: 'ADMIN',
+      });
+      await expect(service.setMemberStatus(3, false, admin)).rejects.toThrow(
+        ForbiddenException,
+      );
+      expect(mockPrismaService.user.update).not.toHaveBeenCalled();
     });
   });
 });

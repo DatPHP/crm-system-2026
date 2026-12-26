@@ -64,11 +64,16 @@ export class MailService {
     }
   }
 
-  async sendWelcomeEmail(name: string, email: string): Promise<void> {
+  async sendWelcomeEmail(
+    name: string,
+    email: string,
+    companyName = 'CRM System',
+    role = 'Member',
+  ): Promise<void> {
     await this.sendMail({
       to: email,
-      subject: '👋 Welcome to CRM System',
-      html: welcomeTemplate(name, this.frontendUrl), // ← thêm
+      subject: `👋 Welcome to ${companyName}`,
+      html: welcomeTemplate(name, this.frontendUrl, companyName, role),
     });
   }
 

@@ -1,10 +1,17 @@
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access -- jest matchers (expect.any/objectContaining) and mock.calls are typed any */
 import { Test, TestingModule } from '@nestjs/testing';
 import { AuthService } from './auth.service';
 import { UsersService } from '../users/users.service';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
-import { ConflictException, UnauthorizedException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  GoneException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { MailService } from '../mail/mail.service';
 import { TenantContext } from '../tenant/tenant-context.service';
 import { createTenantContextMock } from '../tenant/tenant-context.mock';
@@ -20,13 +27,24 @@ import { createHash } from 'crypto';
 const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
 
 // ─── MOCK DATA ────────────────────────────────────────
+const tenant = {
+  id: 3,
+  name: 'Acme',
+  slug: 'acme',
+  plan: 'FREE',
+  isActive: true,
+};
 const mockUser = {
   id: 1,
   name: 'Test User',
   email: 'test@gmail.com',
   password: 'hashedPassword123',
   role: 'ADMIN',
+  avatar: null,
   isActive: true,
+  isPlatformAdmin: false,
+  tenantId: 3,
+  tenant,
   createdAt: new Date(),
   updatedAt: new Date(),
 };
@@ -35,7 +53,6 @@ const mockUser = {
 const mockUsersService = {
   findByEmail: jest.fn(),
   findById: jest.fn(),
-  create: jest.fn(),
 };
 
 const mockJwtService = {
@@ -44,6 +61,12 @@ const mockJwtService = {
 
 const mockConfigService = {
   get: jest.fn().mockReturnValue('test-secret'),
+};
+
+const tx = {
+  user: { findFirst: jest.fn(), create: jest.fn() },
+  tenant: { findUnique: jest.fn(), create: jest.fn() },
+  tenantSequence: { create: jest.fn() },
 };
 
 const mockPrismaService = {
@@ -58,7 +81,8 @@ const mockPrismaService = {
     findUnique: jest.fn(),
     delete: jest.fn(),
   },
-  user: { update: jest.fn() },
+  user: { update: jest.fn(), findUnique: jest.fn() },
+  $transaction: jest.fn((fn: (t: typeof tx) => unknown) => fn(tx)),
 };
 
 const mockMailService = {
@@ -71,8 +95,10 @@ const mockMailService = {
 // ─── TEST SUITE ───────────────────────────────────────
 describe('AuthService', () => {
   let service: AuthService;
+  let tenantContext: ReturnType<typeof createTenantContextMock>;
 
   beforeEach(async () => {
+    tenantContext = createTenantContextMock(null);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AuthService,
@@ -81,7 +107,7 @@ describe('AuthService', () => {
         { provide: ConfigService, useValue: mockConfigService },
         { provide: PrismaService, useValue: mockPrismaService },
         { provide: MailService, useValue: mockMailService },
-        { provide: TenantContext, useValue: createTenantContextMock() },
+        { provide: TenantContext, useValue: tenantContext },
       ],
     }).compile();
 
@@ -93,44 +119,119 @@ describe('AuthService', () => {
     (bcrypt.compare as jest.Mock).mockResolvedValue(true);
   });
 
-  // ─── REGISTER ─────────────────────────────────────────
+  // ─── REGISTER (cũ) ────────────────────────────────────
   describe('register()', () => {
-    const registerDto = {
-      name: 'Test User',
-      email: 'test@gmail.com',
+    it('is disabled: nobody can self-join an existing company', () => {
+      expect(() => service.register()).toThrow(GoneException);
+    });
+  });
+
+  // ─── REGISTER COMPANY ─────────────────────────────────
+  describe('registerCompany()', () => {
+    const dto = {
+      companyName: 'Công ty Đức Anh',
+      name: 'Owner',
+      email: 'Owner@Acme.com',
       password: 'password123',
     };
 
-    it('should register successfully', async () => {
-      mockUsersService.findByEmail.mockResolvedValue(null);
-      mockUsersService.create.mockResolvedValue(mockUser);
-      mockPrismaService.refreshToken.create.mockResolvedValue({});
-
-      const result = await service.register(registerDto);
-
-      expect(result.message).toBe('Register successful');
-      expect(result.user.email).toBe(registerDto.email);
-      expect(result.accessToken).toBeDefined();
-      expect(result.refreshToken).toBeDefined();
+    beforeEach(() => {
+      tx.user.findFirst.mockResolvedValue(null);
+      tx.tenant.findUnique.mockResolvedValue(null);
+      tx.tenant.create.mockResolvedValue({ ...tenant, id: 9 });
+      tx.user.create.mockResolvedValue({
+        ...mockUser,
+        id: 50,
+        role: 'SUPER_ADMIN',
+        tenantId: 9,
+        tenant: { ...tenant, id: 9, name: 'Công ty Đức Anh' },
+      });
     });
 
-    it('should throw ConflictException if email exists', async () => {
-      mockUsersService.findByEmail.mockResolvedValue(mockUser);
+    it('creates tenant + order sequence + SUPER_ADMIN in one transaction', async () => {
+      const result = await service.registerCompany(dto);
 
-      await expect(service.register(registerDto)).rejects.toThrow(
+      expect(mockPrismaService.$transaction).toHaveBeenCalledTimes(1);
+      expect(tenantContext.runWithoutTenant).toHaveBeenCalled();
+      expect(tx.tenant.create).toHaveBeenCalledWith({
+        data: {
+          name: 'Công ty Đức Anh',
+          slug: 'cong-ty-duc-anh',
+          plan: 'FREE',
+        },
+      });
+      expect(tx.tenantSequence.create).toHaveBeenCalledWith({
+        data: { tenantId: 9, name: 'order', value: 0 },
+      });
+      expect(tx.user.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            tenantId: 9,
+            email: 'owner@acme.com',
+            password: 'hashedPassword123',
+            role: 'SUPER_ADMIN',
+          }),
+        }),
+      );
+      expect(result.user.role).toBe('SUPER_ADMIN');
+      expect(result.user.tenant).toEqual(
+        expect.objectContaining({ id: 9, name: 'Công ty Đức Anh' }),
+      );
+      expect(result.accessToken).toBe('mock-jwt-token');
+    });
+
+    it('puts tenantId + isPlatformAdmin into the JWT and the refresh token', async () => {
+      await service.registerCompany(dto);
+      expect(mockJwtService.sign).toHaveBeenCalledWith(
+        {
+          sub: 50,
+          email: mockUser.email,
+          role: 'SUPER_ADMIN',
+          tenantId: 9,
+          isPlatformAdmin: false,
+        },
+        { expiresIn: '15m' },
+      );
+      expect(mockPrismaService.refreshToken.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ userId: 50, tenantId: 9 }),
+      });
+    });
+
+    it('rejects an email that already exists anywhere (case-insensitive)', async () => {
+      tx.user.findFirst.mockResolvedValue({ id: 1 });
+      await expect(service.registerCompany(dto)).rejects.toThrow(
+        ConflictException,
+      );
+      expect(tx.user.findFirst).toHaveBeenCalledWith({
+        where: { email: { equals: 'owner@acme.com', mode: 'insensitive' } },
+      });
+      expect(tx.tenant.create).not.toHaveBeenCalled();
+    });
+
+    it('maps a concurrent unique violation (P2002) to 409', async () => {
+      (mockPrismaService.$transaction as jest.Mock).mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError('dup', {
+          code: 'P2002',
+          clientVersion: 'x',
+        }),
+      );
+      await expect(service.registerCompany(dto)).rejects.toThrow(
         ConflictException,
       );
     });
 
-    it('should hash password before saving', async () => {
-      mockUsersService.findByEmail.mockResolvedValue(null);
-      mockUsersService.create.mockResolvedValue(mockUser);
-      mockPrismaService.refreshToken.create.mockResolvedValue({});
+    it('adds a random suffix when the slug is taken', async () => {
+      tx.tenant.findUnique.mockResolvedValueOnce({ id: 1 });
+      await service.registerCompany(dto);
+      const slug = (
+        tx.tenant.create.mock.calls[0][0] as { data: { slug: string } }
+      ).data.slug;
+      expect(slug).toMatch(/^cong-ty-duc-anh-[a-f0-9]{6}$/);
+    });
 
-      await service.register(registerDto);
-
-      // bcrypt.hash phải được gọi với password gốc
-      expect(bcrypt.hash).toHaveBeenCalledWith(registerDto.password, 10);
+    it('hashes the password before saving', async () => {
+      await service.registerCompany(dto);
+      expect(bcrypt.hash).toHaveBeenCalledWith(dto.password, 10);
     });
   });
 
@@ -142,19 +243,29 @@ describe('AuthService', () => {
     };
 
     it('should login successfully with correct credentials', async () => {
-      mockUsersService.findByEmail.mockResolvedValue(mockUser);
-      (bcrypt.compare as jest.Mock).mockResolvedValue(true);
-      mockPrismaService.refreshToken.create.mockResolvedValue({});
+      mockPrismaService.user.findUnique.mockResolvedValue(mockUser);
 
       const result = await service.login(loginDto);
 
       expect(result.message).toBe('Login successful');
       expect(result.accessToken).toBeDefined();
       expect(result.user.email).toBe(loginDto.email);
+      expect(result.user.tenant).toEqual({
+        id: 3,
+        name: 'Acme',
+        slug: 'acme',
+        plan: 'FREE',
+      });
+      // user được tra bằng bypass (chưa biết tenant)
+      expect(tenantContext.runWithoutTenant).toHaveBeenCalled();
+      expect(mockJwtService.sign).toHaveBeenCalledWith(
+        expect.objectContaining({ tenantId: 3, isPlatformAdmin: false }),
+        { expiresIn: '15m' },
+      );
     });
 
     it('should throw UnauthorizedException if user not found', async () => {
-      mockUsersService.findByEmail.mockResolvedValue(null);
+      mockPrismaService.user.findUnique.mockResolvedValue(null);
 
       await expect(service.login(loginDto)).rejects.toThrow(
         UnauthorizedException,
@@ -162,34 +273,69 @@ describe('AuthService', () => {
     });
 
     it('should throw UnauthorizedException if password wrong', async () => {
-      mockUsersService.findByEmail.mockResolvedValue(mockUser);
+      mockPrismaService.user.findUnique.mockResolvedValue(mockUser);
       (bcrypt.compare as jest.Mock).mockResolvedValue(false); // password sai
 
       await expect(service.login(loginDto)).rejects.toThrow(
         UnauthorizedException,
       );
     });
+
+    it('wrong password on a suspended tenant still says 401 (no status leak)', async () => {
+      mockPrismaService.user.findUnique.mockResolvedValue({
+        ...mockUser,
+        tenant: { ...tenant, isActive: false },
+      });
+      (bcrypt.compare as jest.Mock).mockResolvedValue(false);
+      await expect(service.login(loginDto)).rejects.toThrow(
+        UnauthorizedException,
+      );
+    });
+
+    it('rejects a suspended tenant with 403 TENANT_SUSPENDED', async () => {
+      mockPrismaService.user.findUnique.mockResolvedValue({
+        ...mockUser,
+        tenant: { ...tenant, isActive: false },
+      });
+      await expect(service.login(loginDto)).rejects.toMatchObject({
+        response: { code: 'TENANT_SUSPENDED' },
+      });
+      expect(mockPrismaService.refreshToken.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects a deactivated user with 403 USER_DEACTIVATED', async () => {
+      mockPrismaService.user.findUnique.mockResolvedValue({
+        ...mockUser,
+        isActive: false,
+      });
+      await expect(service.login(loginDto)).rejects.toThrow(ForbiddenException);
+      await expect(service.login(loginDto)).rejects.toMatchObject({
+        response: { code: 'USER_DEACTIVATED' },
+      });
+    });
   });
 
   // ─── REFRESH ──────────────────────────────────────────
   describe('refresh()', () => {
-    it('should refresh token successfully', async () => {
-      const futureDate = new Date();
-      futureDate.setDate(futureDate.getDate() + 7);
+    const future = () => new Date(Date.now() + 7 * 86_400_000);
 
+    it('should refresh token successfully', async () => {
       mockPrismaService.refreshToken.findUnique.mockResolvedValue({
         id: 1,
         token: 'valid-refresh-token',
-        expiresAt: futureDate,
-        user: mockUser,
+        userId: 1,
+        tenantId: 3,
+        expiresAt: future(),
       });
-      mockPrismaService.refreshToken.delete.mockResolvedValue({});
-      mockPrismaService.refreshToken.create.mockResolvedValue({});
+      mockPrismaService.user.findUnique.mockResolvedValue(mockUser);
 
       const result = await service.refresh('valid-refresh-token');
 
       expect(result.accessToken).toBeDefined();
       expect(result.refreshToken).toBeDefined();
+      expect(mockPrismaService.refreshToken.delete).toHaveBeenCalledWith({
+        where: { id: 1 },
+      });
     });
 
     it('should throw UnauthorizedException if token not found', async () => {
@@ -201,20 +347,43 @@ describe('AuthService', () => {
     });
 
     it('should throw UnauthorizedException if token expired', async () => {
-      const pastDate = new Date();
-      pastDate.setDate(pastDate.getDate() - 1);
-
       mockPrismaService.refreshToken.findUnique.mockResolvedValue({
         id: 1,
         token: 'expired-token',
-        expiresAt: pastDate,
-        user: mockUser,
+        userId: 1,
+        tenantId: 3,
+        expiresAt: new Date(Date.now() - 86_400_000),
       });
-      mockPrismaService.refreshToken.delete.mockResolvedValue({});
 
       await expect(service.refresh('expired-token')).rejects.toThrow(
         UnauthorizedException,
       );
+    });
+
+    it('rejects a token issued for another tenant', async () => {
+      mockPrismaService.refreshToken.findUnique.mockResolvedValue({
+        id: 1,
+        userId: 1,
+        tenantId: 99,
+        expiresAt: future(),
+      });
+      mockPrismaService.user.findUnique.mockResolvedValue(mockUser);
+      await expect(service.refresh('t')).rejects.toThrow(UnauthorizedException);
+      expect(mockPrismaService.refreshToken.create).not.toHaveBeenCalled();
+    });
+
+    it('refuses to refresh for a suspended tenant (403)', async () => {
+      mockPrismaService.refreshToken.findUnique.mockResolvedValue({
+        id: 1,
+        userId: 1,
+        tenantId: 3,
+        expiresAt: future(),
+      });
+      mockPrismaService.user.findUnique.mockResolvedValue({
+        ...mockUser,
+        tenant: { ...tenant, isActive: false },
+      });
+      await expect(service.refresh('t')).rejects.toThrow(ForbiddenException);
     });
   });
 
@@ -286,7 +455,6 @@ describe('AuthService', () => {
         mockPrismaService.passwordResetToken.findUnique,
       ).toHaveBeenCalledWith({
         where: { token: sha256('raw') },
-        include: { user: true },
       });
     });
 
@@ -303,7 +471,7 @@ describe('AuthService', () => {
       expect(mockPrismaService.user.update).not.toHaveBeenCalled();
     });
 
-    it('saves the hashed password and deletes the used token', async () => {
+    it('saves the hashed password, deletes the token and revokes sessions', async () => {
       mockPrismaService.passwordResetToken.findUnique.mockResolvedValue({
         id: 5,
         userId: 1,
@@ -317,8 +485,12 @@ describe('AuthService', () => {
         where: { id: 1 },
         data: { password: 'hashedPassword123' },
       });
+      expect(tenantContext.runWithoutTenant).toHaveBeenCalled();
       expect(mockPrismaService.passwordResetToken.delete).toHaveBeenCalledWith({
         where: { id: 5 },
+      });
+      expect(mockPrismaService.refreshToken.deleteMany).toHaveBeenCalledWith({
+        where: { userId: 1 },
       });
       expect(result.message).toBe('Password reset successfully');
     });

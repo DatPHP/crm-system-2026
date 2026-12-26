@@ -21,12 +21,28 @@ describe('UsersController', () => {
     updateProfile: jest.fn(),
     updateAvatar: jest.fn().mockResolvedValue({ avatar: 'url' }),
     changePassword: jest.fn(),
+    listMembers: jest.fn(),
+    inviteMember: jest.fn(),
+    setMemberStatus: jest.fn(),
   };
   const controller = new UsersController(service as unknown as UsersService);
-  const user = { id: 3 };
+  const user = { id: 3, role: 'STAFF' };
   const file = { buffer: Buffer.from('img') } as Express.Multer.File;
 
   beforeEach(() => jest.clearAllMocks());
+
+  it('team endpoints delegate with the current user as actor', async () => {
+    const actor = { id: 3, role: 'ADMIN' };
+    await controller.listMembers();
+    expect(service.listMembers).toHaveBeenCalled();
+
+    const dto = { name: 'S', email: 's@a.c', password: 'password123' };
+    await controller.inviteMember(dto, actor);
+    expect(service.inviteMember).toHaveBeenCalledWith(dto, actor);
+
+    await controller.setMemberStatus(9, { isActive: false }, actor);
+    expect(service.setMemberStatus).toHaveBeenCalledWith(9, false, actor);
+  });
 
   it('profile and password calls use the current user id', async () => {
     await controller.getProfile(user);
