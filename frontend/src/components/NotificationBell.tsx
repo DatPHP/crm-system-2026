@@ -13,7 +13,6 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { notificationService } from "../services/notification.service";
-import { useSocket } from "../hooks/useSocket";
 
 // Icon theo type
 const typeConfig: Record<
@@ -63,8 +62,9 @@ export default function NotificationBell() {
   const dropdownRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { socket } = useSocket();
 
+  // Real-time: useRealtime (Header → ConnectionStatus) đã invalidate
+  // ["notifications"] khi có order:created / order:updated
   const { data, isLoading } = useQuery({
     queryKey: ["notifications"],
     queryFn: notificationService.getAll,
@@ -73,23 +73,6 @@ export default function NotificationBell() {
 
   const notifications = data?.notifications || [];
   const unreadCount = data?.unreadCount || 0;
-
-  // Real-time: khi có order mới → refetch notifications
-  useEffect(() => {
-    if (!socket) return;
-
-    const handleNewOrder = () => {
-      queryClient.invalidateQueries({ queryKey: ["notifications"] });
-    };
-
-    socket.on("order:created", handleNewOrder);
-    socket.on("order:updated", handleNewOrder);
-
-    return () => {
-      socket.off("order:created", handleNewOrder);
-      socket.off("order:updated", handleNewOrder);
-    };
-  }, [socket, queryClient]);
 
   // Click outside → close
   useEffect(() => {
