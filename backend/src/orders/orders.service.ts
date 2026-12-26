@@ -260,6 +260,23 @@ export class OrdersService {
       throw new BadRequestException('Cannot update a cancelled order');
     }
 
+    // Hủy đơn qua PATCH phải đi qua cancel() để hoàn stock
+    if (dto.status === 'CANCELLED') {
+      if (dto.customerId) {
+        await this.prisma.order.update({
+          where: { id },
+          data: { customerId: dto.customerId },
+        });
+      }
+      await this.cancel(id, userId);
+      const cancelled = await this.prisma.order.findUnique({
+        where: { id },
+        include: { customer: true, orderItems: { include: { product: true } } },
+      });
+      if (!cancelled) throw new NotFoundException('Order not found');
+      return cancelled;
+    }
+
     const updated = await this.prisma.order.update({
       where: { id },
       data: {
@@ -269,7 +286,6 @@ export class OrdersService {
       include: { customer: true, orderItems: { include: { product: true } } },
     });
 
-    // Ghi history nếu đổi status
     if (dto.status && dto.status !== order.status) {
       await this.prisma.orderHistory.create({
         data: {
@@ -280,57 +296,51 @@ export class OrdersService {
         },
       });
 
-      // Emit WebSocket event
-      this.eventsGateway.emitOrderUpdated({
-        id: id,
-        orderCode: order.orderCode,
-        status: dto.status,
-      });
-    }
-
-    if (dto.status && dto.status !== order.status) {
-      const statusMessages: Record<string, string> = {
-        PAID: '💳 Order payment confirmed',
-        COMPLETED: '✅ Order completed successfully',
-        CANCELLED: '❌ Order has been cancelled',
-      };
-
-      await this.notificationsService.createForAllAdmins({
-        title: `Order ${order.orderCode} — ${dto.status}`,
-        message:
-          statusMessages[dto.status] || `Status changed to ${dto.status}`,
-        type: `order_${dto.status.toLowerCase()}`,
-        metadata: {
-          orderId: id,
-          orderCode: order.orderCode,
-          status: dto.status,
-        },
-      });
-    }
-
-    // Gửi status update email nếu đổi status
-    if (dto.status && dto.status !== order.status) {
-      const orderWithCustomer = await this.prisma.order.findUnique({
-        where: { id },
-        include: { customer: true },
-      });
-
-      if (orderWithCustomer?.customer?.email) {
-        this.mailService
-          .sendOrderStatusUpdate(
-            orderWithCustomer.customer.email,
-            orderWithCustomer.customer.fullName,
-            orderWithCustomer.orderCode,
-            dto.status,
-          )
-          .catch(() => {});
-      }
+      await this.notifyStatusChange(id, order.orderCode, dto.status);
     }
 
     await this.cache.del('dashboard:summary');
     await this.cache.delPattern('orders:*');
 
     return updated;
+  }
+
+  // ─── Thông báo đổi status: socket + notification + email ──
+  private async notifyStatusChange(
+    id: number,
+    orderCode: string,
+    status: string,
+  ) {
+    this.eventsGateway.emitOrderUpdated({ id, orderCode, status });
+
+    const statusMessages: Record<string, string> = {
+      PAID: '💳 Order payment confirmed',
+      COMPLETED: '✅ Order completed successfully',
+      CANCELLED: '❌ Order has been cancelled',
+    };
+
+    await this.notificationsService.createForAllAdmins({
+      title: `Order ${orderCode} — ${status}`,
+      message: statusMessages[status] || `Status changed to ${status}`,
+      type: `order_${status.toLowerCase()}`,
+      metadata: { orderId: id, orderCode, status },
+    });
+
+    const orderWithCustomer = await this.prisma.order.findUnique({
+      where: { id },
+      include: { customer: true },
+    });
+
+    if (orderWithCustomer?.customer?.email) {
+      this.mailService
+        .sendOrderStatusUpdate(
+          orderWithCustomer.customer.email,
+          orderWithCustomer.customer.fullName,
+          orderWithCustomer.orderCode,
+          status,
+        )
+        .catch(() => {});
+    }
   }
 
   // ─── CANCEL ORDER (hoàn stock) ─────────────────────────
@@ -381,6 +391,8 @@ export class OrdersService {
     await this.cache.del('dashboard:summary');
     await this.cache.delPattern('orders:*');
     await this.cache.delPattern('products:*');
+
+    await this.notifyStatusChange(id, result.orderCode, 'CANCELLED');
 
     return result;
   }

@@ -360,6 +360,49 @@ describe('OrdersService', () => {
       );
     });
 
+    it('should restore stock when status is set to CANCELLED', async () => {
+      const pendingOrder = {
+        ...mockOrder,
+        status: 'PENDING',
+        orderItems: [{ productId: 1, quantity: 3 }],
+      };
+      mockPrismaService.order.findUnique.mockResolvedValue({
+        ...pendingOrder,
+        customer: mockCustomer,
+      });
+
+      const productUpdate = jest.fn().mockResolvedValue(mockProduct);
+      const txOrderUpdate = jest
+        .fn()
+        .mockResolvedValue({ ...pendingOrder, status: 'CANCELLED' });
+      mockPrismaService.$transaction.mockImplementation(
+        (callback: (tx: unknown) => Promise<unknown>) =>
+          callback({
+            order: {
+              findUnique: jest.fn().mockResolvedValue(pendingOrder),
+              update: txOrderUpdate,
+            },
+            product: { update: productUpdate },
+            orderHistory: { create: jest.fn().mockResolvedValue({}) },
+          }),
+      );
+
+      await service.update(1, { status: 'CANCELLED' }, 1);
+
+      expect(productUpdate).toHaveBeenCalledWith({
+        where: { id: 1 },
+        data: { stockQuantity: { increment: 3 } },
+      });
+      expect(txOrderUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({ data: { status: 'CANCELLED' } }),
+      );
+      expect(mockPrismaService.order.update).not.toHaveBeenCalled();
+      expect(mockNotificationsService.createForAllAdmins).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'order_cancelled' }),
+      );
+      expect(mockCacheService.delPattern).toHaveBeenCalledWith('products:*');
+    });
+
     it('should throw NotFoundException if order not found', async () => {
       mockPrismaService.order.findUnique.mockResolvedValue(null);
 
