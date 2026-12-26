@@ -1,11 +1,23 @@
-export function baseTemplate(content: string, title: string): string {
+import { escapeHtml } from './escape';
+
+/**
+ * Khung email chung. `brand` = tên công ty (tenant) gửi email → khách hàng
+ * của công ty A chỉ thấy thương hiệu công ty A. Mọi dữ liệu động phải được
+ * escape trước khi ghép vào `content`.
+ */
+export function baseTemplate(
+  content: string,
+  title: string,
+  brand = 'CRM System',
+): string {
+  const safeBrand = escapeHtml(brand);
   return `
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${title}</title>
+  <title>${escapeHtml(title)}</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f4f6f9; }
@@ -40,14 +52,14 @@ export function baseTemplate(content: string, title: string): string {
 <body>
   <div class="wrapper">
     <div class="header">
-      <h1>CRM System</h1>
+      <h1>${safeBrand}</h1>
       <p>Order Management Platform</p>
     </div>
     <div class="body">
       ${content}
     </div>
     <div class="footer">
-      <p>© ${new Date().getFullYear()} CRM System. All rights reserved.</p>
+      <p>© ${new Date().getFullYear()} ${safeBrand}. All rights reserved.</p>
       <p style="margin-top:8px">This is an automated email, please do not reply.</p>
     </div>
   </div>

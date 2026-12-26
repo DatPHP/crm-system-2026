@@ -6,6 +6,8 @@ import {
   Users,
   ShoppingCart,
   ShieldCheck,
+  UsersRound,
+  Building2,
 } from "lucide-react";
 import { useAuthStore } from "../store/auth.store";
 
@@ -18,8 +20,14 @@ export default function Sidebar({ isOpen }: { isOpen: boolean }) {
     { to: "/products",   icon: Package,         label: "Products"   },
     { to: "/customers",  icon: Users,           label: "Customers"  },
     { to: "/orders",     icon: ShoppingCart,    label: "Orders"     },
+    ...(user?.role === "SUPER_ADMIN" || user?.role === "ADMIN"
+      ? [{ to: "/team", icon: UsersRound, label: "Team" }]
+      : []),
     ...(user?.role === "SUPER_ADMIN"
       ? [{ to: "/audit-logs", icon: ShieldCheck, label: "Audit Logs" }]
+      : []),
+    ...(user?.isPlatformAdmin
+      ? [{ to: "/platform", icon: Building2, label: "Platform" }]
       : []),
   ];
 
@@ -35,7 +43,17 @@ export default function Sidebar({ isOpen }: { isOpen: boolean }) {
       {/* Logo */}
       <div className="h-16 flex items-center justify-center border-b border-gray-700 dark:border-gray-800">
         {isOpen ? (
-          <span className="text-xl font-bold text-blue-400">CRM System</span>
+          <div className="flex flex-col items-center px-3 min-w-0">
+            <span className="text-xl font-bold text-blue-400">CRM System</span>
+            {user?.tenant?.name && (
+              <span
+                className="text-xs text-gray-400 truncate max-w-full"
+                title={user.tenant.name}
+              >
+                {user.tenant.name}
+              </span>
+            )}
+          </div>
         ) : (
           <span className="text-xl font-bold text-blue-400">C</span>
         )}

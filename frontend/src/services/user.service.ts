@@ -8,6 +8,8 @@ export interface UserProfile {
   avatar: string | null;
   isActive: boolean;
   createdAt: string;
+  isPlatformAdmin?: boolean;
+  tenant?: { id: number; name: string; slug: string; plan: string } | null;
 }
 
 export const userService = {

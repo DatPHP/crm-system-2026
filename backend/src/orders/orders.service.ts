@@ -12,6 +12,8 @@ import { MailService } from '../mail/mail.service';
 import { CacheService } from '../cache/cache.service';
 import { EventsGateway } from '../gateway/events.gateway';
 import { NotificationsService } from '../notifications/notifications.service';
+import { TenantContext } from '../tenant/tenant-context.service';
+import { Prisma } from '@prisma/client';
 
 @Injectable()
 export class OrdersService {
@@ -21,17 +23,50 @@ export class OrdersService {
     private cache: CacheService,
     private eventsGateway: EventsGateway,
     private notificationsService: NotificationsService,
+    private tenantContext: TenantContext,
   ) {}
 
-  // Generate order code: ORD-20260516-001
-  private async generateOrderCode(): Promise<string> {
-    const today = new Date();
-    const dateStr = today.toISOString().slice(0, 10).replace(/-/g, '');
+  /**
+   * Mã đơn: ORD-YYYYMMDD-NNN, NNN lấy từ bộ đếm riêng của tenant
+   * (tenant_sequences, tăng nguyên tử trong cùng transaction tạo đơn).
+   * Không dùng count(): 2 request đồng thời sẽ ra trùng mã, và xoá đơn
+   * sẽ làm mã bị dùng lại.
+   */
+  private async generateOrderCode(
+    tx: Prisma.TransactionClient,
+  ): Promise<string> {
+    const tenantId = this.tenantContext.requireTenantId();
+    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
 
-    const count = await this.prisma.order.count();
-    const sequence = String(count + 1).padStart(3, '0');
+    const seq = await tx.tenantSequence.upsert({
+      where: { tenantId_name: { tenantId, name: 'order' } },
+      create: { tenantId, name: 'order', value: 1 },
+      update: { value: { increment: 1 } },
+      select: { value: true },
+    });
 
-    return `ORD-${dateStr}-${sequence}`;
+    return `ORD-${dateStr}-${String(seq.value).padStart(3, '0')}`;
+  }
+
+  /** Tên công ty (tenant) hiện tại — dùng làm thương hiệu trong email khách hàng. */
+  private async companyName(): Promise<string> {
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: this.tenantContext.requireTenantId() },
+      select: { name: true },
+    });
+    return tenant?.name ?? 'CRM System';
+  }
+
+  /** customerId phải thuộc tenant hiện tại (findUnique đã được lọc tenant). */
+  private async assertCustomerInTenant(
+    db: Prisma.TransactionClient | PrismaService,
+    customerId: number,
+  ) {
+    const customer = await db.customer.findUnique({
+      where: { id: customerId },
+    });
+    if (!customer) throw new NotFoundException('Customer not found');
+    return customer;
   }
 
   // ─── GET ALL ───────────────────────────────────────────
@@ -109,10 +144,7 @@ export class OrdersService {
   // ─── CREATE ORDER (Transaction) ────────────────────────
   async create(dto: CreateOrderDto, userId: number) {
     const order = await this.prisma.$transaction(async (tx) => {
-      const customer = await tx.customer.findUnique({
-        where: { id: dto.customerId },
-      });
-      if (!customer) throw new NotFoundException('Customer not found');
+      await this.assertCustomerInTenant(tx, dto.customerId);
 
       const orderItemsData: Array<{
         productId: number;
@@ -154,7 +186,7 @@ export class OrdersService {
         });
       }
 
-      const orderCode = await this.generateOrderCode();
+      const orderCode = await this.generateOrderCode(tx);
 
       const order = await tx.order.create({
         data: {
@@ -174,11 +206,17 @@ export class OrdersService {
         },
       });
 
+      // Trừ kho có điều kiện: chặn bán quá tồn khi 2 đơn đặt cùng lúc
       for (const item of dto.items) {
-        await tx.product.update({
-          where: { id: item.productId },
+        const { count } = await tx.product.updateMany({
+          where: { id: item.productId, stockQuantity: { gte: item.quantity } },
           data: { stockQuantity: { decrement: item.quantity } },
         });
+        if (count !== 1) {
+          throw new BadRequestException(
+            `Product #${item.productId} no longer has enough stock`,
+          );
+        }
       }
 
       await tx.orderHistory.create({
@@ -226,20 +264,25 @@ export class OrdersService {
     });
 
     if (fullOrder && fullOrder.customer && fullOrder.customer.email) {
+      const companyName = await this.companyName();
       this.mailService
-        .sendOrderConfirmation(fullOrder.customer.email, {
-          orderCode: fullOrder.orderCode,
-          customerName: fullOrder.customer.fullName,
-          customerEmail: fullOrder.customer.email,
-          items: fullOrder.orderItems.map((item) => ({
-            productTitle: item.product.title,
-            quantity: item.quantity,
-            unitPrice: Number(item.unitPrice),
-            subtotal: Number(item.subtotal),
-          })),
-          totalPrice: Number(fullOrder.totalPrice),
-          createdAt: fullOrder.createdAt,
-        })
+        .sendOrderConfirmation(
+          fullOrder.customer.email,
+          {
+            orderCode: fullOrder.orderCode,
+            customerName: fullOrder.customer.fullName,
+            customerEmail: fullOrder.customer.email,
+            items: fullOrder.orderItems.map((item) => ({
+              productTitle: item.product.title,
+              quantity: item.quantity,
+              unitPrice: Number(item.unitPrice),
+              subtotal: Number(item.subtotal),
+            })),
+            totalPrice: Number(fullOrder.totalPrice),
+            createdAt: fullOrder.createdAt,
+          },
+          companyName,
+        )
         .catch(() => {});
     }
 
@@ -258,6 +301,11 @@ export class OrdersService {
     // Không cho update order đã CANCELLED
     if (order.status === 'CANCELLED') {
       throw new BadRequestException('Cannot update a cancelled order');
+    }
+
+    // Không cho gắn đơn vào khách hàng của công ty khác
+    if (dto.customerId) {
+      await this.assertCustomerInTenant(this.prisma, dto.customerId);
     }
 
     // Hủy đơn qua PATCH phải đi qua cancel() để hoàn stock
@@ -332,12 +380,14 @@ export class OrdersService {
     });
 
     if (orderWithCustomer?.customer?.email) {
+      const companyName = await this.companyName();
       this.mailService
         .sendOrderStatusUpdate(
           orderWithCustomer.customer.email,
           orderWithCustomer.customer.fullName,
           orderWithCustomer.orderCode,
           status,
+          companyName,
         )
         .catch(() => {});
     }

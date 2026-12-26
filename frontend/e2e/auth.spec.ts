@@ -22,7 +22,7 @@ test.describe("Authentication", () => {
     await page.goto("/login");
     await page.click('a[href="/register"]');
     await page.waitForURL(/register/);
-    await expect(page.locator("h1")).toContainText("Create Account");
+    await expect(page.locator("h1")).toContainText("Register your company");
     // Có link back to login
     await expect(page.locator('a[href="/login"]')).toBeVisible();
   });

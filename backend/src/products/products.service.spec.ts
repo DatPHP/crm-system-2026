@@ -19,11 +19,13 @@ const mockPrismaService = {
   product: {
     findMany: jest.fn(),
     findUnique: jest.fn(),
+    findFirst: jest.fn(),
     create: jest.fn(),
     update: jest.fn(),
     delete: jest.fn(),
     count: jest.fn(),
   },
+  category: { findUnique: jest.fn() },
 };
 
 // Thêm mock CacheService
@@ -114,8 +116,9 @@ describe('ProductsService', () => {
     };
 
     it('should create product successfully', async () => {
-      mockPrismaService.product.findUnique.mockResolvedValue(null); // SKU chưa tồn tại
+      mockPrismaService.product.findFirst.mockResolvedValue(null); // SKU chưa tồn tại trong tenant
       mockPrismaService.product.create.mockResolvedValue(mockProduct);
+      mockPrismaService.category.findUnique.mockResolvedValue({ id: 1 });
 
       const result = await service.create(createDto);
       expect(result.sku).toBe('IP15-001');
@@ -128,11 +131,52 @@ describe('ProductsService', () => {
     });
 
     it('should throw ConflictException if SKU exists', async () => {
-      mockPrismaService.product.findUnique.mockResolvedValue(mockProduct);
+      mockPrismaService.product.findFirst.mockResolvedValue(mockProduct);
 
       await expect(service.create(createDto)).rejects.toThrow(
         ConflictException,
       );
+    });
+  });
+
+  describe('tenant FK validation', () => {
+    it('create() rejects a categoryId of another company (404, nothing written)', async () => {
+      mockPrismaService.product.findFirst.mockResolvedValue(null);
+      mockPrismaService.category.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.create({
+          title: 'X',
+          sku: 'X-1',
+          price: 1,
+          stockQuantity: 1,
+          categoryId: 999,
+        }),
+      ).rejects.toThrow('Category not found');
+      expect(mockPrismaService.product.create).not.toHaveBeenCalled();
+    });
+
+    it('update() rejects moving a product to a foreign category', async () => {
+      mockPrismaService.product.findUnique.mockResolvedValue(mockProduct);
+      mockPrismaService.category.findUnique.mockResolvedValue(null);
+
+      await expect(service.update(1, { categoryId: 999 })).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(mockPrismaService.product.update).not.toHaveBeenCalled();
+    });
+
+    it('update() rejects a SKU already used in the company (409)', async () => {
+      mockPrismaService.product.findUnique.mockResolvedValue(mockProduct);
+      mockPrismaService.product.findFirst.mockResolvedValue({ id: 2 });
+
+      await expect(service.update(1, { sku: 'TAKEN' })).rejects.toThrow(
+        ConflictException,
+      );
+      expect(mockPrismaService.product.findFirst).toHaveBeenCalledWith({
+        where: { sku: 'TAKEN', NOT: { id: 1 } },
+      });
+      expect(mockPrismaService.product.update).not.toHaveBeenCalled();
     });
   });
 

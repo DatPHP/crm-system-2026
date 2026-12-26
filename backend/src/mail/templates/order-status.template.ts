@@ -1,4 +1,5 @@
 import { baseTemplate } from './base.template';
+import { escapeHtml } from './escape';
 
 export const statusConfig = {
   PAID: {
@@ -34,6 +35,7 @@ export function orderStatusTemplate(
   orderCode: string,
   status: string,
   frontendUrl: string,
+  companyName = 'CRM System',
 ) {
   const baseUrl = (frontendUrl || '').replace(/\/$/, '');
   const config = isOrderStatus(status)
@@ -41,24 +43,24 @@ export function orderStatusTemplate(
     : {
         label: status,
         badge: 'status-pending',
-        message: `Your order status has been updated to ${status}.`,
+        message: `Your order status has been updated to ${escapeHtml(status)}.`,
         emoji: '📦',
       };
 
   const content = `
     <h2>Order Update ${config.emoji}</h2>
-    <p>Hi <strong>${customerName}</strong>,</p>
+    <p>Hi <strong>${escapeHtml(customerName)}</strong>,</p>
     <p>${config.message}</p>
 
     <div class="card">
       <div class="card-row">
         <span class="label">Order Code</span>
-        <span class="value" style="font-family:monospace">${orderCode}</span>
+        <span class="value" style="font-family:monospace">${escapeHtml(orderCode)}</span>
       </div>
       <div class="card-row">
         <span class="label">New Status</span>
         <span class="value">
-          <span class="status-badge ${config.badge}">${config.label}</span>
+          <span class="status-badge ${config.badge}">${escapeHtml(config.label)}</span>
         </span>
       </div>
       <div class="card-row">
@@ -71,5 +73,5 @@ export function orderStatusTemplate(
       View Order →
     </a>
   `;
-  return baseTemplate(content, `Order Update — ${orderCode}`);
+  return baseTemplate(content, `Order Update — ${orderCode}`, companyName);
 }

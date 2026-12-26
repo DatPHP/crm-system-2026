@@ -40,6 +40,8 @@ const entityColors: Record<string, string> = {
   Customer: "text-green-600  dark:text-green-400",
   Category: "text-orange-600 dark:text-orange-400",
   User: "text-pink-600   dark:text-pink-400",
+  Tenant: "text-red-600    dark:text-red-400",
+  Notification: "text-gray-600 dark:text-gray-400",
 };
 
 export default function AuditLogsPage() {

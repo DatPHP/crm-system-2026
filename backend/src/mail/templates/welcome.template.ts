@@ -1,20 +1,32 @@
 import { baseTemplate } from './base.template';
+import { escapeHtml } from './escape';
 
-export function welcomeTemplate(name: string, frontendUrl: string): string {
+export function welcomeTemplate(
+  name: string,
+  frontendUrl: string,
+  companyName = 'CRM System',
+  role = 'Member',
+): string {
   const baseUrl = (frontendUrl || '').replace(/\/$/, '');
+  const safeName = escapeHtml(name);
+  const safeCompany = escapeHtml(companyName);
   const content = `
-    <h2>Welcome to CRM System! 👋</h2>
-    <p>Hi <strong>${name}</strong>,</p>
+    <h2>Welcome to ${safeCompany}! 👋</h2>
+    <p>Hi <strong>${safeName}</strong>,</p>
     <p>Your account has been created successfully. You can now manage orders, products, and customers.</p>
 
     <div class="card">
       <div class="card-row">
+        <span class="label">Company</span>
+        <span class="value">${safeCompany}</span>
+      </div>
+      <div class="card-row">
         <span class="label">Account Name</span>
-        <span class="value">${name}</span>
+        <span class="value">${safeName}</span>
       </div>
       <div class="card-row">
         <span class="label">Role</span>
-        <span class="value">Admin</span>
+        <span class="value">${escapeHtml(role)}</span>
       </div>
       <div class="card-row">
         <span class="label">Status</span>
@@ -31,5 +43,5 @@ export function welcomeTemplate(name: string, frontendUrl: string): string {
       If you did not create this account, please ignore this email.
     </p>
   `;
-  return baseTemplate(content, 'Welcome to CRM System');
+  return baseTemplate(content, `Welcome to ${safeCompany}`);
 }

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { io, Socket } from "socket.io-client";
+import { onSessionEnd } from "../lib/session";
 
 // Bỏ đúng hậu tố "/api" ở cuối (không đụng tới host như "api.example.com")
 export function toSocketUrl(apiUrl: string | undefined): string {
@@ -21,10 +22,18 @@ function getSocket(): Socket {
       transports: ["websocket", "polling"],
       reconnectionDelay: 1000,
       reconnectionAttempts: 5,
+      // Đọc token MỖI lần (re)connect → luôn dùng access token mới nhất sau refresh.
+      // Server chỉ cho socket vào phòng của đúng công ty trong token.
+      auth: (cb) => cb({ token: localStorage.getItem("accessToken") ?? "" }),
     });
   }
   return sharedSocket;
 }
+
+// Đăng xuất / bị khoá → ngắt realtime ngay, phiên sau tạo kết nối mới
+onSessionEnd(() => {
+  sharedSocket?.disconnect();
+});
 
 export function useSocket() {
   const [socket] = useState(getSocket);

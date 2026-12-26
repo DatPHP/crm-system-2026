@@ -6,6 +6,8 @@ import { MailService } from '../mail/mail.service';
 import { CacheService } from '../cache/cache.service';
 import { EventsGateway } from '../gateway/events.gateway';
 import { NotificationsService } from '../notifications/notifications.service';
+import { TenantContext } from '../tenant/tenant-context.service';
+import { createTenantContextMock } from '../tenant/tenant-context.mock';
 
 // ─── MOCK DATA ────────────────────────────────────────
 const mockCustomer = {
@@ -51,6 +53,7 @@ const mockPrismaService = {
   customer: { findUnique: jest.fn() },
   product: { findUnique: jest.fn(), update: jest.fn(), count: jest.fn() },
   orderHistory: { create: jest.fn() },
+  tenant: { findUnique: jest.fn().mockResolvedValue({ name: 'Acme' }) },
   $transaction: jest.fn(),
 };
 
@@ -98,6 +101,7 @@ describe('OrdersService', () => {
         { provide: CacheService, useValue: mockCacheService },
         { provide: EventsGateway, useValue: mockGateway },
         { provide: NotificationsService, useValue: mockNotificationsService }, // ← thêm
+        { provide: TenantContext, useValue: createTenantContextMock(1) },
       ],
     }).compile();
 
@@ -171,11 +175,13 @@ describe('OrdersService', () => {
             customer: { findUnique: jest.fn().mockResolvedValue(mockCustomer) },
             product: {
               findUnique: jest.fn().mockResolvedValue(mockProduct),
-              update: jest.fn().mockResolvedValue(mockProduct),
+              updateMany: jest.fn().mockResolvedValue({ count: 1 }),
             },
             order: {
               create: jest.fn().mockResolvedValue(mockOrder),
-              count: jest.fn().mockResolvedValue(0),
+            },
+            tenantSequence: {
+              upsert: jest.fn().mockResolvedValue({ value: 1 }),
             },
             orderHistory: { create: jest.fn().mockResolvedValue({}) },
           };
@@ -206,6 +212,62 @@ describe('OrdersService', () => {
           type: 'order_created',
         }),
       );
+    });
+
+    it('takes the order number from the tenant sequence (no count())', async () => {
+      const upsert = jest.fn().mockResolvedValue({ value: 26 });
+      const orderCreate = jest.fn().mockResolvedValue(mockOrder);
+      mockPrismaService.$transaction.mockImplementation(
+        (callback: (tx: unknown) => Promise<unknown>) =>
+          callback({
+            customer: { findUnique: jest.fn().mockResolvedValue(mockCustomer) },
+            product: {
+              findUnique: jest.fn().mockResolvedValue(mockProduct),
+              updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+            },
+            order: { create: orderCreate },
+            tenantSequence: { upsert },
+            orderHistory: { create: jest.fn().mockResolvedValue({}) },
+          }),
+      );
+      mockPrismaService.order.findUnique.mockResolvedValue(null);
+
+      await service.create(createDto, 1);
+
+      expect(upsert).toHaveBeenCalledWith({
+        where: { tenantId_name: { tenantId: 1, name: 'order' } },
+        create: { tenantId: 1, name: 'order', value: 1 },
+        update: { value: { increment: 1 } },
+        select: { value: true },
+      });
+      const [[arg]] = orderCreate.mock.calls as [
+        [{ data: { orderCode: string } }],
+      ];
+      expect(arg.data.orderCode).toMatch(/^ORD-[0-9]{8}-026$/);
+      expect(mockPrismaService.order.count).not.toHaveBeenCalled();
+    });
+
+    it('rejects the order when stock was taken by a concurrent order', async () => {
+      mockPrismaService.$transaction.mockImplementation(
+        (callback: (tx: unknown) => Promise<unknown>) =>
+          callback({
+            customer: { findUnique: jest.fn().mockResolvedValue(mockCustomer) },
+            product: {
+              findUnique: jest.fn().mockResolvedValue(mockProduct),
+              updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+            },
+            order: { create: jest.fn().mockResolvedValue(mockOrder) },
+            tenantSequence: {
+              upsert: jest.fn().mockResolvedValue({ value: 2 }),
+            },
+            orderHistory: { create: jest.fn() },
+          }),
+      );
+
+      await expect(service.create(createDto, 1)).rejects.toThrow(
+        'no longer has enough stock',
+      );
+      expect(mockGateway.emitOrderCreated).not.toHaveBeenCalled();
     });
 
     it('should throw NotFoundException if customer not found', async () => {
@@ -406,6 +468,24 @@ describe('OrdersService', () => {
     it('should throw NotFoundException if order not found', async () => {
       mockPrismaService.order.findUnique.mockResolvedValue(null);
 
+      await expect(service.update(999, {}, 1)).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+
+    it('rejects moving an order to a customer of another company', async () => {
+      mockPrismaService.order.findUnique.mockResolvedValue(mockOrder);
+      // findUnique đã được extension lọc theo tenant → khách công ty khác = null
+      mockPrismaService.customer.findUnique.mockResolvedValue(null);
+
+      await expect(service.update(1, { customerId: 999 }, 1)).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(mockPrismaService.order.update).not.toHaveBeenCalled();
+    });
+
+    it('keeps the not-found contract', async () => {
+      mockPrismaService.order.findUnique.mockResolvedValue(null);
       await expect(service.update(999, {}, 1)).rejects.toThrow(
         NotFoundException,
       );

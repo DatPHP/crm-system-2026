@@ -25,7 +25,9 @@ npm test                   # Jest unit tests (*.spec.ts under src/)
 npx jest src/orders/orders.service.spec.ts      # single test file
 npx jest -t "creates an order"                  # single test by name
 npm run test:cov           # what CI runs
-npm run test:e2e           # supertest e2e (test/jest-e2e.json)
+npm run test:e2e           # supertest + socket.io e2e on a REAL DB (test/jest-e2e.json); skipped unless DATABASE_URL has ?schema=<non-public>
+npm run platform:admin -- <email> [--revoke]    # grant/revoke platform admin
+npm run db:tenant-check    # verify no row has NULL tenantId
 npx prisma generate        # required after schema changes (and before tests in CI)
 npx prisma migrate dev --name <name>
 ```
@@ -40,7 +42,7 @@ npx playwright test e2e/orders.spec.ts          # single spec
 npm run test:e2e:ui
 ```
 
-Playwright E2E requires the backend running at `http://localhost:3000` with the seeded demo account `admin@gmail.com` / `password123`. `e2e/auth.setup.ts` logs in (API first, browser fallback) and writes `e2e/.auth/user.json`, which the `chromium` project reuses as storage state. Tests run serially (1 worker). E2E is not run in the root CI.
+Playwright E2E requires the backend running at `http://localhost:3000` with the seeded demo account `admin@gmail.com` / `password123`. `e2e/auth.setup.ts` logs in (API first, browser fallback) and writes `e2e/.auth/user.json`, which the `chromium` project reuses as storage state. Tests run serially (1 worker). Playwright is not run in CI; the backend isolation e2e suite is (job `backend-isolation`, Postgres service container).
 
 **Docker:** `docker-compose up --build` from the repo root starts both services in dev mode (builder target, `src/` bind-mounted). Env vars come from root `.env` (see `.env.docker`).
 
@@ -49,18 +51,23 @@ Playwright E2E requires the backend running at `http://localhost:3000` with the 
 ## Backend architecture
 
 - `main.ts` imports `./instrument` first (Sentry must init before anything else), sets global prefix `/api`, global `ValidationPipe` with `whitelist` + `forbidNonWhitelisted` (unknown DTO fields cause 400), `AllExceptionsFilter`, and the global `AuditInterceptor`. CORS allows `http://localhost:5173` and `FRONTEND_URL`.
-- Feature modules (`orders`, `products`, `customers`, `categories`, `users`, `dashboard`, `export`, `upload`, `notifications`, `audit`, `auth`, `mail`) follow controller → service → `PrismaService`.
+- `main.ts` delegates HTTP wiring to `app.setup.ts` `configureApp(app)`, which e2e tests reuse — put new global pipes/filters/interceptors there.
+- Feature modules (`orders`, `products`, `customers`, `categories`, `users`, `dashboard`, `export`, `upload`, `notifications`, `audit`, `auth`, `mail`, `platform`) follow controller → service → `PrismaService`.
+- **Multi-tenancy (row-level, Phase C):** every business row has `tenantId`. `TenantContext` (`src/tenant/`, nestjs-cls) holds the current tenant; `JwtStrategy` sets it per request. `src/prisma/tenant.extension.ts` (Prisma `$extends`) auto-filters reads/updates/deletes and stamps creates for `User, Customer, Category, Product, Order, Notification, AuditLog`, and **throws if no tenant is set** — use `tenantContext.runWithoutTenant()` for deliberate cross-tenant work (login lookups, platform admin) and `runAsTenant(id, fn)` for background work; `await` inside the callback (PrismaPromise is lazy). Not covered by the extension: nested writes, `$queryRaw`, and unscoped models (`Tenant, TenantSequence, RefreshToken, PasswordResetToken, OrderItem, OrderHistory`) — **validate any client-supplied foreign id through the scoped client** (see `assertCustomerInTenant`, `assertCategoryInTenant`). Raw SQL must be schema-qualified (Neon pooler ignores `?schema=`). Unique keys are compound with `tenantId` (sku, slug, orderCode); user email is global. Order codes come from `tenant_sequences` (atomic upsert), never `count()`. Unit tests use `createTenantContextMock(tenantId)`.
+- **Roles are per company**; `users.isPlatformAdmin` + `PlatformAdminGuard` gate `/platform/*` (manage all tenants). `/auth/register` is 410; companies sign up via `/auth/register-company`; members are added by the team endpoints in `users`. Locked user / suspended tenant → 403 with `code` `USER_DEACTIVATED` / `TENANT_SUSPENDED`.
 - **Global modules** injectable anywhere without importing: `CacheModule` (`CacheService`), `GatewayModule` (`EventsGateway`), `PrismaModule`, `ConfigModule`.
 - **Auth/RBAC:** controllers use `@UseGuards(JwtAuthGuard, RolesGuard)` plus `@Roles('ADMIN', 'SUPER_ADMIN')` per handler; no `@Roles` means any authenticated user. Roles: `SUPER_ADMIN`, `ADMIN`, `STAFF`. `@CurrentUser()` gets the JWT user. Access + refresh token flow (`RefreshToken` model).
 - **Caching (`cache/cache.service.ts`):** Upstash REST client; if `UPSTASH_REDIS_REST_*` is unset or Redis errors/times out, every method silently degrades to a no-op/miss. Reads use `cache.getOrSet(key, CacheService.TTL.X, fn)` with keys like `orders:...`, `products:...`, `dashboard:summary`. **Any write must invalidate the affected keys** (e.g. order mutations call `del('dashboard:summary')`, `delPattern('orders:*')`, `delPattern('products:*')` because stock changes).
 - **Order write path** (`orders.service.ts`): `prisma.$transaction` validates stock, creates order + items, decrements stock, records `OrderHistory`; then invalidates cache, emits Socket.io events via `EventsGateway` (`order:created`, `order:updated`, `dashboard:updated`, `notification`, broadcast to all clients), and calls `NotificationsService.createForAllAdmins` to persist per-user DB notifications. Status changes to PAID/COMPLETED/CANCELLED produce typed notifications. Emails go via `MailService` (Resend).
-- **Audit logging:** `AuditInterceptor` logs every POST/PATCH/PUT/DELETE (skipping auth routes). It derives the entity from the URL segment (`orders` → `Order`, etc. via a hard-coded map) and the entity id from the first numeric path segment. New audited resources need to be added to that map.
-- Schema: `prisma/schema.prisma` (User, Customer, Category [self-referencing parent/child], Product, Order, OrderItem, OrderHistory, RefreshToken, PasswordResetToken, Notification, AuditLog).
+- **Audit logging:** `AuditInterceptor` logs every POST/PATCH/PUT/DELETE (skipping auth routes) under the request's tenant, redacting password/token/secret fields. It derives the entity from the URL segment (`orders` → `Order`, … `notifications` → `Notification`, `tenants` → `Tenant` via a hard-coded `ENTITY_MAP`) and the entity id from the first numeric path segment. New audited resources need to be added to that map.
+- **Tenant-aware infrastructure:** `CacheService` prefixes every key with `{CACHE_NAMESPACE:}t:{tenantId}:` (callers pass logical keys; no tenant → cache skipped). `EventsGateway` requires a JWT in the socket handshake and emits only to `tenant:{id}` rooms (`emitToCurrentTenant`); `disconnectUser`/`disconnectTenant` on lock/suspend. Cloudinary uploads go to `tenantFolder(tenantId, kind)`; e-mails take the company name and escape all dynamic values.
+- Schema: `prisma/schema.prisma` (Tenant, TenantSequence, User, Customer, Category [self-referencing parent/child], Product, Order, OrderItem, OrderHistory, RefreshToken, PasswordResetToken, Notification, AuditLog).
 
 ## Frontend architecture
 
 - `src/lib/axios.ts` is the single API client. Base URL is `VITE_API_URL`, **falling back to the production Render URL** if unset, so set `VITE_API_URL=http://localhost:3000/api` for local work. It attaches the `accessToken` from localStorage and on 401 refreshes via `/auth/refresh` once, else redirects to `/login`.
 - `src/services/*.service.ts` wrap API calls; pages call them through React Query (`useQuery`/`useMutation`). Query keys are plain resource names (`["orders"]`, `["dashboard"]`, `["order", id]`, `["notifications"]`). Real-time sync depends on them.
-- **Real-time:** `hooks/useSocket.ts` (singleton Socket.io connection; URL derived from `VITE_API_URL` minus `/api`) → `hooks/useRealtime.ts` subscribes to server events, invalidates matching query keys, and shows Sonner toasts. Mounted through `ConnectionStatus` in the header.
-- **State:** Zustand `store/auth.store.ts` (user object incl. role is persisted, and `Sidebar` reads it to gate menu items) and `store/theme.store.ts` (toggles `dark` class on `<html>` before React renders).
+- **Session:** `lib/session.ts` `clearLocalSession()` / `forceLogout(reason)` wipe tokens, the persisted store, the shared React Query cache (`lib/queryClient.ts`) and the socket; `lib/axios.ts` calls it on 403 `TENANT_SUSPENDED`/`USER_DEACTIVATED` and the login page shows `?reason=`. `/auth/*` errors are never intercepted.
+- **Real-time:** `hooks/useSocket.ts` (singleton Socket.io connection; URL derived from `VITE_API_URL` minus `/api`; sends the access token in the handshake `auth`) → `hooks/useRealtime.ts` subscribes to server events, invalidates matching query keys, and shows Sonner toasts. Mounted through `ConnectionStatus` in the header.
+- **State:** Zustand `store/auth.store.ts` (user object incl. role, `tenant` and `isPlatformAdmin` is persisted; `Sidebar` reads it to gate menu items, `routes/RequireRole.tsx` guards `/team` and `/platform`) and `store/theme.store.ts` (toggles `dark` class on `<html>` before React renders).
 - Routing: `App.tsx` with `routes/ProtectedRoute.tsx` and `layouts/CRMLayout.tsx` (Sidebar + Header). `@/` aliases `src/`. `components/ui/` is shadcn-generated.

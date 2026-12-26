@@ -2,7 +2,10 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Resend } from 'resend';
 import { welcomeTemplate } from './templates/welcome.template';
-import { orderConfirmationTemplate } from './templates/order-confirmation.template';
+import {
+  orderConfirmationTemplate,
+  type OrderData,
+} from './templates/order-confirmation.template';
 import { orderStatusTemplate } from './templates/order-status.template';
 import { resetPasswordTemplate } from './templates/reset-password.template';
 
@@ -64,22 +67,28 @@ export class MailService {
     }
   }
 
-  async sendWelcomeEmail(name: string, email: string): Promise<void> {
+  async sendWelcomeEmail(
+    name: string,
+    email: string,
+    companyName = 'CRM System',
+    role = 'Member',
+  ): Promise<void> {
     await this.sendMail({
       to: email,
-      subject: '👋 Welcome to CRM System',
-      html: welcomeTemplate(name, this.frontendUrl), // ← thêm
+      subject: `👋 Welcome to ${companyName}`,
+      html: welcomeTemplate(name, this.frontendUrl, companyName, role),
     });
   }
 
   async sendOrderConfirmation(
     customerEmail: string,
-    orderData: any,
+    orderData: OrderData,
+    companyName = 'CRM System',
   ): Promise<void> {
     await this.sendMail({
       to: customerEmail,
-      subject: `✅ Order Confirmed — ${orderData.orderCode}`,
-      html: orderConfirmationTemplate(orderData, this.frontendUrl), // ← thêm
+      subject: `✅ [${companyName}] Order Confirmed — ${orderData.orderCode}`,
+      html: orderConfirmationTemplate(orderData, this.frontendUrl, companyName),
     });
   }
 
@@ -88,21 +97,24 @@ export class MailService {
     customerName: string,
     orderCode: string,
     status: string,
+    companyName = 'CRM System',
   ): Promise<void> {
     const subjects: Record<string, string> = {
       PAID: `💳 Payment Confirmed — ${orderCode}`,
       COMPLETED: `✅ Order Completed — ${orderCode}`,
       CANCELLED: `❌ Order Cancelled — ${orderCode}`,
     };
+    const subject = subjects[status] || `📦 Order Update — ${orderCode}`;
     await this.sendMail({
       to: customerEmail,
-      subject: subjects[status] || `📦 Order Update — ${orderCode}`,
+      subject: `[${companyName}] ${subject}`,
       html: orderStatusTemplate(
         customerName,
         orderCode,
         status,
         this.frontendUrl,
-      ), // ← thêm
+        companyName,
+      ),
     });
   }
 

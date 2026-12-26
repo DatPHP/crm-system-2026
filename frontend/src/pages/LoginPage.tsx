@@ -1,10 +1,12 @@
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { useAuthStore } from "../store/auth.store";
 import api from "../lib/axios";
+import { LOGOUT_MESSAGES, isLogoutReason } from "../lib/session";
+import { apiErrorCode, apiErrorMessage } from "../lib/api-error";
 
 const schema = z.object({
   email: z.string().email("Email không hợp lệ"),
@@ -16,6 +18,9 @@ type FormData = z.infer<typeof schema>;
 export default function LoginPage() {
   const navigate = useNavigate();
   const setAuth = useAuthStore((s) => s.setAuth);
+  const [params] = useSearchParams();
+  const reason = params.get("reason");
+  const reasonMessage = isLogoutReason(reason) ? LOGOUT_MESSAGES[reason] : null;
 
   const {
     register,
@@ -31,8 +36,13 @@ export default function LoginPage() {
       setAuth(res.data.user, res.data.accessToken, res.data.refreshToken);
       toast.success("Đăng nhập thành công!");
       navigate("/dashboard");
-    } catch (err: any) {
-      toast.error(err.response?.data?.message || "Đăng nhập thất bại");
+    } catch (err) {
+      const code = apiErrorCode(err);
+      toast.error(
+        isLogoutReason(code)
+          ? LOGOUT_MESSAGES[code]
+          : apiErrorMessage(err, "Đăng nhập thất bại"),
+      );
     }
   };
 
@@ -42,6 +52,15 @@ export default function LoginPage() {
         <h1 className="text-2xl font-bold text-center mb-6 text-gray-900 dark:text-white">
           CRM Login
         </h1>
+
+        {reasonMessage && (
+          <div
+            role="alert"
+            className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200"
+          >
+            {reasonMessage}
+          </div>
+        )}
 
         <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
           <div>
@@ -102,12 +121,12 @@ export default function LoginPage() {
           </button>
         </form>
         <p className="text-center text-sm text-gray-500 dark:text-gray-400 mt-4">
-          Don't have an account?{" "}
+          New company?{" "}
           <a
             href="/register"
             className="text-blue-600 hover:underline font-medium"
           >
-            Register
+            Register your company
           </a>
         </p>
       </div>

@@ -4,6 +4,7 @@ import { AuthService } from './auth.service';
 describe('AuthController', () => {
   const service = {
     register: jest.fn(),
+    registerCompany: jest.fn(),
     login: jest.fn(),
     refresh: jest.fn(),
     logout: jest.fn(),
@@ -14,10 +15,18 @@ describe('AuthController', () => {
 
   beforeEach(() => jest.clearAllMocks());
 
-  it('register/login pass the DTO through', async () => {
-    const reg = { name: 'A', email: 'a@b.c', password: 'secret123' };
-    await controller.register(reg);
-    expect(service.register).toHaveBeenCalledWith(reg);
+  it('register-company/login pass the DTO through; legacy register delegates', async () => {
+    const reg = {
+      companyName: 'Acme',
+      name: 'A',
+      email: 'a@b.c',
+      password: 'secret123',
+    };
+    await controller.registerCompany(reg);
+    expect(service.registerCompany).toHaveBeenCalledWith(reg);
+
+    controller.register();
+    expect(service.register).toHaveBeenCalled();
 
     const login = { email: 'a@b.c', password: 'secret123' };
     await controller.login(login);

@@ -1,4 +1,5 @@
 import { baseTemplate } from './base.template';
+import { escapeHtml } from './escape';
 
 interface OrderItem {
   productTitle: string;
@@ -7,7 +8,7 @@ interface OrderItem {
   subtotal: number;
 }
 
-interface OrderData {
+export interface OrderData {
   orderCode: string;
   customerName: string;
   customerEmail: string;
@@ -19,6 +20,7 @@ interface OrderData {
 export function orderConfirmationTemplate(
   order: OrderData,
   frontendUrl: string,
+  companyName = 'CRM System',
 ): string {
   const baseUrl = (frontendUrl || '').replace(/\/$/, '');
   const formatCurrency = (val: number) =>
@@ -28,7 +30,7 @@ export function orderConfirmationTemplate(
     .map(
       (item) => `
     <tr>
-      <td>${item.productTitle}</td>
+      <td>${escapeHtml(item.productTitle)}</td>
       <td style="text-align:center">${item.quantity}</td>
       <td style="text-align:right">${formatCurrency(item.unitPrice)}</td>
       <td style="text-align:right">${formatCurrency(item.subtotal)}</td>
@@ -39,13 +41,13 @@ export function orderConfirmationTemplate(
 
   const content = `
     <h2>Order Confirmation ✅</h2>
-    <p>Hi <strong>${order.customerName}</strong>,</p>
-    <p>Your order has been received and is being processed.</p>
+    <p>Hi <strong>${escapeHtml(order.customerName)}</strong>,</p>
+    <p>Your order with <strong>${escapeHtml(companyName)}</strong> has been received and is being processed.</p>
 
     <div class="card">
       <div class="card-row">
         <span class="label">Order Code</span>
-        <span class="value" style="font-family:monospace">${order.orderCode}</span>
+        <span class="value" style="font-family:monospace">${escapeHtml(order.orderCode)}</span>
       </div>
       <div class="card-row">
         <span class="label">Date</span>
@@ -82,5 +84,9 @@ export function orderConfirmationTemplate(
       View Order →
     </a>
   `;
-  return baseTemplate(content, `Order Confirmation — ${order.orderCode}`);
+  return baseTemplate(
+    content,
+    `Order Confirmation — ${order.orderCode}`,
+    companyName,
+  );
 }

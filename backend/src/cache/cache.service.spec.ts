@@ -1,6 +1,7 @@
 import { ConfigService } from '@nestjs/config';
 import { Logger } from '@nestjs/common';
 import { CacheService } from './cache.service';
+import { createTenantContextMock } from '../tenant/tenant-context.mock';
 
 const redisMock = {
   get: jest.fn(),
@@ -26,6 +27,8 @@ const configured = {
 };
 
 describe('CacheService', () => {
+  let ctx: ReturnType<typeof createTenantContextMock>;
+
   beforeAll(() => {
     jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
@@ -35,13 +38,14 @@ describe('CacheService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    ctx = createTenantContextMock(7);
   });
 
   describe('when Redis is not configured', () => {
     let service: CacheService;
 
     beforeEach(() => {
-      service = new CacheService(makeConfig({}));
+      service = new CacheService(makeConfig({}), ctx);
     });
 
     it('does not create a Redis client', () => {
@@ -74,7 +78,7 @@ describe('CacheService', () => {
     let service: CacheService;
 
     beforeEach(() => {
-      service = new CacheService(makeConfig(configured));
+      service = new CacheService(makeConfig(configured), ctx);
     });
 
     it('creates the client with retries disabled and a timeout signal', () => {
@@ -90,7 +94,10 @@ describe('CacheService', () => {
 
     it('uses CACHE_TIMEOUT_MS for the abort signal', () => {
       const timeoutSpy = jest.spyOn(AbortSignal, 'timeout');
-      new CacheService(makeConfig({ ...configured, CACHE_TIMEOUT_MS: '300' }));
+      new CacheService(
+        makeConfig({ ...configured, CACHE_TIMEOUT_MS: '300' }),
+        ctx,
+      );
       const opts = (Redis as unknown as jest.Mock).mock.calls.at(-1)[0] as {
         signal: () => AbortSignal;
       };
@@ -116,7 +123,7 @@ describe('CacheService', () => {
 
     it('set() stores JSON with TTL', async () => {
       await service.set('k', { a: 1 }, 60);
-      expect(redisMock.setex).toHaveBeenCalledWith('k', 60, '{"a":1}');
+      expect(redisMock.setex).toHaveBeenCalledWith('t:7:k', 60, '{"a":1}');
     });
 
     it('set() swallows Redis errors', async () => {
@@ -126,18 +133,20 @@ describe('CacheService', () => {
 
     it('del() deletes the key and swallows errors', async () => {
       await service.del('k');
-      expect(redisMock.del).toHaveBeenCalledWith('k');
+      expect(redisMock.del).toHaveBeenCalledWith('t:7:k');
 
       redisMock.del.mockRejectedValueOnce(new Error('down'));
       await expect(service.del('k')).resolves.toBeUndefined();
     });
 
     it('delPattern() deletes every matching key', async () => {
-      redisMock.keys.mockResolvedValue(['orders:1', 'orders:2']);
+      redisMock.keys.mockResolvedValue(['t:7:orders:1', 't:7:orders:2']);
       await service.delPattern('orders:*');
-      expect(redisMock.keys).toHaveBeenCalledWith('orders:*');
-      expect(redisMock.del).toHaveBeenCalledWith('orders:1');
-      expect(redisMock.del).toHaveBeenCalledWith('orders:2');
+      expect(redisMock.keys).toHaveBeenCalledWith('t:7:orders:*');
+      expect(redisMock.del).toHaveBeenCalledWith(
+        't:7:orders:1',
+        't:7:orders:2',
+      );
     });
 
     it('delPattern() does nothing when no keys match', async () => {
@@ -165,7 +174,11 @@ describe('CacheService', () => {
       await expect(service.getOrSet('k', 10, fetcher)).resolves.toEqual({
         fresh: true,
       });
-      expect(redisMock.setex).toHaveBeenCalledWith('k', 10, '{"fresh":true}');
+      expect(redisMock.setex).toHaveBeenCalledWith(
+        't:7:k',
+        10,
+        '{"fresh":true}',
+      );
     });
 
     it('getOrSet() does not wait for a slow cache write', async () => {
@@ -173,6 +186,58 @@ describe('CacheService', () => {
       redisMock.setex.mockReturnValue(new Promise(() => undefined)); // never resolves
       const fetcher = jest.fn().mockResolvedValue('data');
       await expect(service.getOrSet('k', 10, fetcher)).resolves.toBe('data');
+    });
+
+    it('get() reads the tenant-prefixed key', async () => {
+      redisMock.get.mockResolvedValue(null);
+      await service.get('dashboard:summary');
+      expect(redisMock.get).toHaveBeenCalledWith('t:7:dashboard:summary');
+    });
+
+    it('two tenants never share a key', async () => {
+      redisMock.setex.mockResolvedValue('OK');
+      await service.set('dashboard:summary', 1, 60);
+      ctx.setTenantId(8);
+      await service.set('dashboard:summary', 2, 60);
+      expect(redisMock.setex).toHaveBeenNthCalledWith(
+        1,
+        't:7:dashboard:summary',
+        60,
+        '1',
+      );
+      expect(redisMock.setex).toHaveBeenNthCalledWith(
+        2,
+        't:8:dashboard:summary',
+        60,
+        '2',
+      );
+    });
+
+    it('skips the cache entirely without a tenant (fail closed)', async () => {
+      ctx.getTenantId.mockReturnValue(null);
+      const fetcher = jest.fn().mockResolvedValue('db');
+      await expect(service.getOrSet('k', 10, fetcher)).resolves.toBe('db');
+      await service.del('k');
+      await service.delPattern('orders:*');
+      expect(redisMock.get).not.toHaveBeenCalled();
+      expect(redisMock.setex).not.toHaveBeenCalled();
+      expect(redisMock.del).not.toHaveBeenCalled();
+      expect(redisMock.keys).not.toHaveBeenCalled();
+    });
+
+    it('skips the cache in platform bypass mode', async () => {
+      ctx.isBypassed.mockReturnValue(true);
+      await expect(service.get('k')).resolves.toBeNull();
+      expect(redisMock.get).not.toHaveBeenCalled();
+    });
+
+    it('prefixes CACHE_NAMESPACE when set', async () => {
+      const nsService = new CacheService(
+        makeConfig({ ...configured, CACHE_NAMESPACE: 'local' }),
+        ctx,
+      );
+      await nsService.del('k');
+      expect(redisMock.del).toHaveBeenCalledWith('local:t:7:k');
     });
 
     it('getOrSet() propagates fetcher errors', async () => {
