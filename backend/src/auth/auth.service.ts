@@ -163,14 +163,23 @@ export class AuthService {
     }
 
     if (tokenRecord.expiresAt < new Date()) {
-      await this.prisma.refreshToken.delete({ where: { id: tokenRecord.id } });
+      await this.prisma.refreshToken.deleteMany({
+        where: { id: tokenRecord.id },
+      });
       throw new UnauthorizedException(
         'Refresh token expired, please login again',
       );
     }
 
-    // Xoay vòng: token cũ chỉ dùng được 1 lần
-    await this.prisma.refreshToken.delete({ where: { id: tokenRecord.id } });
+    // Xoay vòng: token cũ chỉ dùng được 1 lần. deleteMany = "giành" token một
+    // cách nguyên tử: 2 request song song cùng token → chỉ 1 cái xoá được (count 1),
+    // cái còn lại nhận 401 thay vì lỗi P2025 → 500.
+    const claimed = await this.prisma.refreshToken.deleteMany({
+      where: { id: tokenRecord.id },
+    });
+    if (claimed.count !== 1) {
+      throw new UnauthorizedException('Refresh token already used');
+    }
 
     const user = await this.tenantContext.runWithoutTenant(() =>
       this.findAuthUserBy({ id: tokenRecord.userId }),

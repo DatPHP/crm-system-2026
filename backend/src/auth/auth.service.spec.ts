@@ -319,6 +319,10 @@ describe('AuthService', () => {
   describe('refresh()', () => {
     const future = () => new Date(Date.now() + 7 * 86_400_000);
 
+    beforeEach(() => {
+      mockPrismaService.refreshToken.deleteMany.mockResolvedValue({ count: 1 });
+    });
+
     it('should refresh token successfully', async () => {
       mockPrismaService.refreshToken.findUnique.mockResolvedValue({
         id: 1,
@@ -333,9 +337,28 @@ describe('AuthService', () => {
 
       expect(result.accessToken).toBeDefined();
       expect(result.refreshToken).toBeDefined();
-      expect(mockPrismaService.refreshToken.delete).toHaveBeenCalledWith({
+      expect(mockPrismaService.refreshToken.deleteMany).toHaveBeenCalledWith({
         where: { id: 1 },
       });
+    });
+
+    it('a token already claimed by a parallel request → 401, not a 500', async () => {
+      mockPrismaService.refreshToken.findUnique.mockResolvedValue({
+        id: 1,
+        token: 'raced',
+        userId: 1,
+        tenantId: 3,
+        expiresAt: future(),
+      });
+      mockPrismaService.user.findUnique.mockResolvedValue(mockUser);
+      // request kia đã xoá token trước
+      mockPrismaService.refreshToken.deleteMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.refresh('raced')).rejects.toThrow(
+        UnauthorizedException,
+      );
+      expect(mockPrismaService.refreshToken.create).not.toHaveBeenCalled();
+      expect(mockPrismaService.refreshToken.delete).not.toHaveBeenCalled();
     });
 
     it('should throw UnauthorizedException if token not found', async () => {
