@@ -87,7 +87,10 @@ describe('UsersService', () => {
 
       const result = await service.create(data);
       expect(result).toEqual(mockUser);
-      expect(mockPrismaService.user.create).toHaveBeenCalledWith({ data });
+      // Đăng ký luôn tạo STAFF, không bao giờ ADMIN
+      expect(mockPrismaService.user.create).toHaveBeenCalledWith({
+        data: { ...data, role: 'STAFF' },
+      });
     });
   });
 

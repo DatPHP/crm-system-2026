@@ -24,7 +24,8 @@ export class UsersService {
   }
 
   async create(data: { name: string; email: string; password: string }) {
-    return this.prisma.user.create({ data });
+    // Luôn gán STAFF tường minh — không phụ thuộc default của DB
+    return this.prisma.user.create({ data: { ...data, role: 'STAFF' } });
   }
 
   // ─── GET PROFILE ──────────────────────────────────

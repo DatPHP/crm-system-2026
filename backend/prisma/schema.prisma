@@ -19,7 +19,7 @@ model User {
   name      String
   email     String   @unique
   password  String
-  role      Role     @default(ADMIN) // đổi từ String sang Role
+  role      Role     @default(STAFF) // đăng ký công khai chỉ được STAFF; ADMIN phải do SUPER_ADMIN cấp
   avatar    String?
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
