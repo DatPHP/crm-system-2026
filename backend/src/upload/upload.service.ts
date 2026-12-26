@@ -1,15 +1,26 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
 import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
 import { PrismaService } from '../prisma/prisma.service';
+import { TenantContext } from '../tenant/tenant-context.service';
+import { CacheService } from '../cache/cache.service';
+
+/** Thư mục Cloudinary tách theo công ty: crm/{tenantId}/{kind} */
+export function tenantFolder(tenantId: number, kind: 'products' | 'avatars') {
+  return `crm/${tenantId}/${kind}`;
+}
 
 @Injectable()
 export class UploadService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private tenantContext: TenantContext,
+    private cache: CacheService,
+  ) {}
 
   // Upload buffer lên Cloudinary
   async uploadImage(
     buffer: Buffer,
-    folder: string = 'crm-products',
+    folder: string,
   ): Promise<UploadApiResponse> {
     return new Promise((resolve, reject) => {
       cloudinary.uploader
@@ -62,7 +73,10 @@ export class UploadService {
     }
 
     // Upload ảnh mới
-    const result = await this.uploadImage(buffer, 'crm-products');
+    const result = await this.uploadImage(
+      buffer,
+      tenantFolder(this.tenantContext.requireTenantId(), 'products'),
+    );
 
     // Tạo thumbnail URL từ Cloudinary transformation
     const thumbnail = cloudinary.url(result.public_id, {
@@ -83,6 +97,7 @@ export class UploadService {
       },
       include: { category: true },
     });
+    await this.cache.delPattern('products:*');
 
     return {
       message: 'Image uploaded successfully',
@@ -104,7 +119,7 @@ export class UploadService {
 
     await this.deleteImage(product.imagePublicId);
 
-    return this.prisma.product.update({
+    const updated = await this.prisma.product.update({
       where: { id: productId },
       data: {
         image: null,
@@ -112,5 +127,7 @@ export class UploadService {
         thumbnail: null,
       },
     });
+    await this.cache.delPattern('products:*');
+    return updated;
   }
 }

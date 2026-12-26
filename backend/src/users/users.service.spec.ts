@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access -- jest matchers (expect.any/objectContaining) and mock.calls are typed any */
+import { EventsGateway } from '../gateway/events.gateway';
 import { Test, TestingModule } from '@nestjs/testing';
 import { UsersService } from './users.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -43,6 +44,8 @@ const mockPrismaService = {
 
 const mockMail = { sendWelcomeEmail: jest.fn().mockResolvedValue(undefined) };
 
+const mockGateway = { disconnectUser: jest.fn() };
+
 describe('UsersService', () => {
   let service: UsersService;
   let tenantContext: ReturnType<typeof createTenantContextMock>;
@@ -55,6 +58,7 @@ describe('UsersService', () => {
         { provide: PrismaService, useValue: mockPrismaService },
         { provide: TenantContext, useValue: tenantContext },
         { provide: MailService, useValue: mockMail },
+        { provide: EventsGateway, useValue: mockGateway },
       ],
     }).compile();
 
@@ -335,6 +339,7 @@ describe('UsersService', () => {
       expect(mockPrismaService.refreshToken.deleteMany).toHaveBeenCalledWith({
         where: { userId: 5 },
       });
+      expect(mockGateway.disconnectUser).toHaveBeenCalledWith(5);
     });
 
     it('re-activating does not touch refresh tokens', async () => {
@@ -344,6 +349,7 @@ describe('UsersService', () => {
       });
       await service.setMemberStatus(5, true, owner);
       expect(mockPrismaService.refreshToken.deleteMany).not.toHaveBeenCalled();
+      expect(mockGateway.disconnectUser).not.toHaveBeenCalled();
     });
 
     it('404 for a user outside my tenant (filtered out by the extension)', async () => {

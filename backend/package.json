@@ -18,7 +18,8 @@
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
-    "db:tenant-check": "ts-node prisma/seed-tenant-migration.ts --check"
+    "db:tenant-check": "ts-node prisma/seed-tenant-migration.ts --check",
+    "platform:admin": "ts-node prisma/promote-platform-admin.ts"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.1",

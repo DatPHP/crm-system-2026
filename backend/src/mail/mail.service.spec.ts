@@ -87,7 +87,9 @@ describe('MailService', () => {
         createdAt: new Date('2026-01-01'),
       });
       const mail = lastMail();
-      expect(mail.subject).toBe('✅ Order Confirmed — ORD-20260101-001');
+      expect(mail.subject).toBe(
+        '✅ [CRM System] Order Confirmed — ORD-20260101-001',
+      );
       expect(mail.html).toContain('iPhone');
       expect(mail.html).toContain('$1,000.00');
     });
@@ -105,11 +107,41 @@ describe('MailService', () => {
           'John',
           'ORD-1',
           status,
+          'Acme',
         );
-        expect(lastMail().subject).toBe(subject);
+        expect(lastMail().subject).toBe(`[Acme] ${subject}`);
         expect(lastMail().html).toContain('ORD-1');
+        expect(lastMail().html).toContain('<h1>Acme</h1>');
       },
     );
+
+    it('brands order emails with the company and escapes user data', async () => {
+      await service.sendOrderConfirmation(
+        'x@example.com',
+        {
+          orderCode: 'ORD-1',
+          customerName: '<script>alert(1)</script>',
+          customerEmail: 'x@example.com',
+          items: [
+            {
+              productTitle: '<b>Hack</b>',
+              quantity: 1,
+              unitPrice: 1,
+              subtotal: 1,
+            },
+          ],
+          totalPrice: 1,
+          createdAt: new Date('2026-01-01'),
+        },
+        'Công ty <A&B>',
+      );
+      const mail = lastMail();
+      expect(mail.subject).toContain('[Công ty <A&B>]');
+      expect(mail.html).toContain('Công ty &lt;A&amp;B&gt;');
+      expect(mail.html).not.toContain('<script>');
+      expect(mail.html).not.toContain('<b>Hack</b>');
+      expect(mail.html).not.toContain('CRM System');
+    });
 
     it('sendResetPassword() includes the reset link with token', async () => {
       await service.sendResetPassword('John', 'john@example.com', 'tok123');

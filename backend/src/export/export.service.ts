@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import * as ExcelJS from 'exceljs';
 
@@ -279,7 +279,7 @@ export class ExportService {
       },
     });
 
-    if (!order) throw new Error('Order not found');
+    if (!order) throw new NotFoundException('Order not found');
 
     return new Promise((resolve, reject) => {
       const PDFDocument = require('pdfkit');

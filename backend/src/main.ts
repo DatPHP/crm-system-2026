@@ -7,7 +7,6 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { AllExceptionsFilter } from './filters/http-exception.filter';
 import { AuditInterceptor } from './audit/audit.interceptor';
-import { AuditService } from './audit/audit.service';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
@@ -40,8 +39,8 @@ async function bootstrap() {
   app.useGlobalFilters(new AllExceptionsFilter());
 
   // ← THÊM: Đăng ký Audit Interceptor global
-  const auditService = app.get(AuditService);
-  app.useGlobalInterceptors(new AuditInterceptor(auditService));
+  // Lấy từ DI để có đủ dependency (AuditService + TenantContext)
+  app.useGlobalInterceptors(app.get(AuditInterceptor));
 
   const config = new DocumentBuilder()
     .setTitle('CRM API')

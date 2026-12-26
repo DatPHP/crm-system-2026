@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   ConflictException,
+  BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateCategoryDto } from './dto/create-category.dto';
@@ -69,6 +70,7 @@ export class CategoriesService {
     // Kiểm tra slug unique
     const existing = await this.prisma.category.findFirst({ where: { slug } });
     if (existing) throw new ConflictException('Slug already exists');
+    if (dto.parentId) await this.assertParentInTenant(dto.parentId);
 
     const newCategory = await this.prisma.category.create({
       data: {
@@ -94,6 +96,19 @@ export class CategoriesService {
     const slug =
       dto.slug || (dto.name ? this.generateSlug(dto.name) : undefined);
 
+    if (slug && slug !== existing.slug) {
+      const dup = await this.prisma.category.findFirst({
+        where: { slug, NOT: { id } },
+      });
+      if (dup) throw new ConflictException('Slug already exists');
+    }
+    if (dto.parentId) {
+      if (dto.parentId === id) {
+        throw new BadRequestException('A category cannot be its own parent');
+      }
+      await this.assertParentInTenant(dto.parentId, id);
+    }
+
     const updatedCategory = await this.prisma.category.update({
       where: { id },
       data: {
@@ -113,6 +128,34 @@ export class CategoriesService {
     }
 
     return updatedCategory;
+  }
+
+  /**
+   * parentId phải thuộc công ty hiện tại và không tạo vòng lặp
+   * (cha mới không được là con/cháu của chính category đang sửa).
+   */
+  private async assertParentInTenant(parentId: number, selfId?: number) {
+    let cursor: number | null = parentId;
+    for (let depth = 0; cursor !== null && depth < 50; depth++) {
+      const node: { id: number; parentId: number | null } | null =
+        await this.prisma.category.findUnique({
+          where: { id: cursor },
+          select: { id: true, parentId: true },
+        });
+      if (!node) {
+        if (cursor === parentId) {
+          throw new NotFoundException('Parent category not found');
+        }
+        return;
+      }
+      if (selfId !== undefined && node.id === selfId) {
+        throw new BadRequestException(
+          'A category cannot be moved under its own descendant',
+        );
+      }
+      if (selfId === undefined) return; // tạo mới: chỉ cần cha tồn tại
+      cursor = node.parentId;
+    }
   }
 
   async remove(id: number) {

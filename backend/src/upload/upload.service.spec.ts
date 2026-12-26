@@ -2,6 +2,9 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException } from '@nestjs/common';
 import { UploadService } from './upload.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { TenantContext } from '../tenant/tenant-context.service';
+import { createTenantContextMock } from '../tenant/tenant-context.mock';
+import { CacheService } from '../cache/cache.service';
 
 type UploadCallback = (error: unknown, result?: unknown) => void;
 
@@ -28,6 +31,8 @@ const mockPrisma = {
   product: { findUnique: jest.fn(), update: jest.fn() },
 };
 
+const mockCache = { delPattern: jest.fn().mockResolvedValue(undefined) };
+
 const buffer = Buffer.from('img');
 
 describe('UploadService', () => {
@@ -38,6 +43,8 @@ describe('UploadService', () => {
       providers: [
         UploadService,
         { provide: PrismaService, useValue: mockPrisma },
+        { provide: TenantContext, useValue: createTenantContextMock(12) },
+        { provide: CacheService, useValue: mockCache },
       ],
     }).compile();
 
@@ -65,7 +72,7 @@ describe('UploadService', () => {
 
     it('rejects when Cloudinary returns an error', async () => {
       uploadOutcome = { error: new Error('quota exceeded') };
-      await expect(service.uploadImage(buffer)).rejects.toThrow(
+      await expect(service.uploadImage(buffer, 'x')).rejects.toThrow(
         'quota exceeded',
       );
     });
@@ -114,6 +121,12 @@ describe('UploadService', () => {
         },
         include: { category: true },
       });
+      // Ảnh của mỗi công ty nằm trong thư mục riêng
+      expect(cloudinary.uploader.upload_stream).toHaveBeenCalledWith(
+        expect.objectContaining({ folder: 'crm/12/products' }),
+        expect.any(Function),
+      );
+      expect(mockCache.delPattern).toHaveBeenCalledWith('products:*');
       expect(result).toEqual({
         message: 'Image uploaded successfully',
         image: 'https://cdn/abc.jpg',

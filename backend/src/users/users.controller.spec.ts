@@ -11,6 +11,7 @@ jest.mock('cloudinary', () => ({
   },
 }));
 
+import { createTenantContextMock } from '../tenant/tenant-context.mock';
 import { v2 as cloudinary } from 'cloudinary';
 import { UsersController } from './users.controller';
 import { UsersService } from './users.service';
@@ -25,7 +26,10 @@ describe('UsersController', () => {
     inviteMember: jest.fn(),
     setMemberStatus: jest.fn(),
   };
-  const controller = new UsersController(service as unknown as UsersService);
+  const controller = new UsersController(
+    service as unknown as UsersService,
+    createTenantContextMock(12),
+  );
   const user = { id: 3, role: 'STAFF' };
   const file = { buffer: Buffer.from('img') } as Express.Multer.File;
 
@@ -60,13 +64,13 @@ describe('UsersController', () => {
     });
   });
 
-  it('updateAvatar() uploads to crm-avatars and saves the secure URL', async () => {
+  it('updateAvatar() uploads to the tenant avatar folder and saves the secure URL', async () => {
     uploadOutcome = { result: { secure_url: 'https://cdn/avatar.jpg' } };
 
     await controller.updateAvatar(user, file);
 
     expect(cloudinary.uploader.upload_stream).toHaveBeenCalledWith(
-      expect.objectContaining({ folder: 'crm-avatars' }),
+      expect.objectContaining({ folder: 'crm/12/avatars' }),
       expect.any(Function),
     );
     expect(service.updateAvatar).toHaveBeenCalledWith(

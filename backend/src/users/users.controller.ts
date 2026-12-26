@@ -29,13 +29,18 @@ import { UpdateMemberStatusDto } from './dto/update-member-status.dto';
 import { RolesGuard } from '../guards/roles.guard';
 import { Roles } from '../decorators/roles.decorator';
 import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
+import { TenantContext } from '../tenant/tenant-context.service';
+import { tenantFolder } from '../upload/upload.service';
 
 @ApiTags('Users')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('users')
 export class UsersController {
-  constructor(private usersService: UsersService) {}
+  constructor(
+    private usersService: UsersService,
+    private tenantContext: TenantContext,
+  ) {}
 
   @Get('profile')
   @ApiOperation({ summary: 'Get current user profile' })
@@ -69,7 +74,15 @@ export class UsersController {
     const result = await new Promise<UploadApiResponse>((resolve, reject) => {
       cloudinary.uploader
         .upload_stream(
-          { folder: 'crm-avatars', width: 200, height: 200, crop: 'fill' },
+          {
+            folder: tenantFolder(
+              this.tenantContext.requireTenantId(),
+              'avatars',
+            ),
+            width: 200,
+            height: 200,
+            crop: 'fill',
+          },
           (error, result) =>
             error || !result
               ? reject(new Error(error?.message ?? 'Upload failed'))

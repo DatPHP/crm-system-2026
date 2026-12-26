@@ -88,6 +88,10 @@ describe('CategoriesService', () => {
     it('uses the provided slug and invalidates the parent', async () => {
       mockPrisma.category.findFirst.mockResolvedValue(null);
       mockPrisma.category.create.mockResolvedValue(category);
+      mockPrisma.category.findUnique.mockResolvedValue({
+        id: 5,
+        parentId: null,
+      });
 
       await service.create({ name: 'Phones', slug: 'custom', parentId: 5 });
 
@@ -115,10 +119,10 @@ describe('CategoriesService', () => {
     });
 
     it('regenerates slug from new name and invalidates caches', async () => {
-      mockPrisma.category.findUnique.mockResolvedValue({
-        ...category,
-        parentId: 2,
-      });
+      mockPrisma.category.findUnique
+        .mockResolvedValueOnce({ ...category, parentId: 2 }) // existing
+        .mockResolvedValueOnce({ id: 3, parentId: null }); // new parent
+      mockPrisma.category.findFirst.mockResolvedValue(null);
       mockPrisma.category.update.mockResolvedValue(category);
 
       await service.update(1, { name: 'New Name', parentId: 3 });
@@ -131,6 +135,44 @@ describe('CategoriesService', () => {
       expect(mockCache.del).toHaveBeenCalledWith('categories:1');
       expect(mockCache.del).toHaveBeenCalledWith('categories:2');
       expect(mockCache.del).toHaveBeenCalledWith('categories:3');
+    });
+
+    it('rejects a parent from another company (404)', async () => {
+      mockPrisma.category.findUnique
+        .mockResolvedValueOnce(category)
+        .mockResolvedValueOnce(null);
+      mockPrisma.category.findFirst.mockResolvedValue(null);
+
+      await expect(service.update(1, { parentId: 99 })).rejects.toThrow(
+        'Parent category not found',
+      );
+      expect(mockPrisma.category.update).not.toHaveBeenCalled();
+    });
+
+    it('rejects making a category its own parent', async () => {
+      mockPrisma.category.findUnique.mockResolvedValueOnce(category);
+      await expect(service.update(1, { parentId: 1 })).rejects.toThrow(
+        'own parent',
+      );
+    });
+
+    it('rejects moving a category under its own descendant (cycle)', async () => {
+      mockPrisma.category.findUnique
+        .mockResolvedValueOnce(category) // existing #1
+        .mockResolvedValueOnce({ id: 4, parentId: 1 }) // #4 is a child of #1
+        .mockResolvedValueOnce({ id: 1, parentId: null }); // walk reaches #1
+      await expect(service.update(1, { parentId: 4 })).rejects.toThrow(
+        'own descendant',
+      );
+      expect(mockPrisma.category.update).not.toHaveBeenCalled();
+    });
+
+    it('rejects renaming to a slug already used in the company (409)', async () => {
+      mockPrisma.category.findUnique.mockResolvedValueOnce(category);
+      mockPrisma.category.findFirst.mockResolvedValue({ id: 2 });
+      await expect(service.update(1, { slug: 'taken' })).rejects.toThrow(
+        ConflictException,
+      );
     });
 
     it('updates description only, without touching slug', async () => {

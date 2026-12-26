@@ -81,6 +81,7 @@ export class ProductsService {
       where: { sku: dto.sku },
     });
     if (existing) throw new ConflictException('SKU already exists');
+    await this.assertCategoryInTenant(dto.categoryId);
 
     const newProduct = await this.prisma.product.create({
       data: {
@@ -107,6 +108,16 @@ export class ProductsService {
     const existing = await this.prisma.product.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Product not found');
 
+    if (dto.sku && dto.sku !== existing.sku) {
+      const dup = await this.prisma.product.findFirst({
+        where: { sku: dto.sku, NOT: { id } },
+      });
+      if (dup) throw new ConflictException('SKU already exists');
+    }
+    if (dto.categoryId && dto.categoryId !== existing.categoryId) {
+      await this.assertCategoryInTenant(dto.categoryId);
+    }
+
     const updatedProduct = await this.prisma.product.update({
       where: { id },
       data: dto,
@@ -121,6 +132,15 @@ export class ProductsService {
     }
 
     return updatedProduct;
+  }
+
+  /** categoryId phải là danh mục của công ty hiện tại (chặn gắn FK chéo tenant). */
+  private async assertCategoryInTenant(categoryId: number) {
+    const category = await this.prisma.category.findUnique({
+      where: { id: categoryId },
+      select: { id: true },
+    });
+    if (!category) throw new NotFoundException('Category not found');
   }
 
   async remove(id: number) {

@@ -1,3 +1,4 @@
+import { EventsGateway } from '../gateway/events.gateway';
 import {
   ConflictException,
   ForbiddenException,
@@ -37,6 +38,7 @@ export class UsersService {
     private prisma: PrismaService,
     private tenantContext: TenantContext,
     private mailService: MailService,
+    private eventsGateway: EventsGateway,
   ) {}
 
   async findByEmail(email: string) {
@@ -233,6 +235,8 @@ export class UsersService {
 
     if (!isActive) {
       await this.prisma.refreshToken.deleteMany({ where: { userId: id } });
+      // Ngắt realtime ngay, không đợi token hết hạn
+      this.eventsGateway.disconnectUser(id);
     }
 
     return updated;

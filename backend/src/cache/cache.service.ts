@@ -1,10 +1,22 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Redis } from '@upstash/redis';
+import { TenantContext } from '../tenant/tenant-context.service';
 
+/**
+ * Cache dùng chung (Upstash REST). Mọi key đều được tự động gắn tiền tố tenant:
+ *
+ *   {CACHE_NAMESPACE:}t:{tenantId}:{key}
+ *
+ * → service chỉ cần dùng key logic ('orders:...', 'dashboard:summary'), không
+ * thể đọc/xoá nhầm cache của công ty khác. Không có tenant trong context
+ * (job nền, platform admin bypass) → bỏ qua cache hoàn toàn (fail-closed:
+ * luôn đọc DB, không ghi gì).
+ */
 @Injectable()
 export class CacheService {
   private redis: Redis | null = null;
+  private readonly namespace: string;
   private readonly logger = new Logger(CacheService.name);
 
   // TTL mặc định (giây)
@@ -16,10 +28,16 @@ export class CacheService {
     CUSTOMERS: 60 * 5, // 5 phút
   };
 
-  constructor(private config: ConfigService) {
+  constructor(
+    private config: ConfigService,
+    private tenantContext: TenantContext,
+  ) {
     const url = this.config.get<string>('UPSTASH_REDIS_REST_URL');
     const token = this.config.get<string>('UPSTASH_REDIS_REST_TOKEN');
     const timeoutMs = Number(this.config.get('CACHE_TIMEOUT_MS')) || 1500;
+    // Cho phép môi trường local/staging dùng chung 1 Redis với prod mà không đụng key prod
+    const ns = (this.config.get<string>('CACHE_NAMESPACE') ?? '').trim();
+    this.namespace = ns ? `${ns}:` : '';
 
     if (!url || !token) {
       this.logger.warn('⚠️ Redis not configured — caching disabled');
@@ -35,60 +53,72 @@ export class CacheService {
     this.logger.log(`✅ Redis cache ready (Upstash, timeout: ${timeoutMs}ms)`);
   }
 
+  /** Key vật lý trong Redis cho tenant hiện tại; null = không cache. */
+  private scoped(key: string): string | null {
+    if (this.tenantContext.isBypassed()) return null;
+    const tenantId = this.tenantContext.getTenantId();
+    if (!tenantId) return null;
+    return `${this.namespace}t:${tenantId}:${key}`;
+  }
+
   // ─── GET ──────────────────────────────────────────────
   async get<T>(key: string): Promise<T | null> {
-    if (!this.redis) return null;
+    const fullKey = this.scoped(key);
+    if (!this.redis || !fullKey) return null;
 
     try {
-      const data = await this.redis.get<T>(key);
+      const data = await this.redis.get<T>(fullKey);
       if (data) {
-        this.logger.debug(`🎯 Cache HIT: ${key}`);
+        this.logger.debug(`🎯 Cache HIT: ${fullKey}`);
       }
       return data;
     } catch (error) {
-      this.logger.error(`Cache GET error for ${key}:`, error);
+      this.logger.error(`Cache GET error for ${fullKey}:`, error);
       return null;
     }
   }
 
   // ─── SET ──────────────────────────────────────────────
-  async set(key: string, value: any, ttl: number): Promise<void> {
-    if (!this.redis) return;
+  async set(key: string, value: unknown, ttl: number): Promise<void> {
+    const fullKey = this.scoped(key);
+    if (!this.redis || !fullKey) return;
 
     try {
-      await this.redis.setex(key, ttl, JSON.stringify(value));
-      this.logger.debug(`💾 Cache SET: ${key} (TTL: ${ttl}s)`);
+      await this.redis.setex(fullKey, ttl, JSON.stringify(value));
+      this.logger.debug(`💾 Cache SET: ${fullKey} (TTL: ${ttl}s)`);
     } catch (error) {
-      this.logger.error(`Cache SET error for ${key}:`, error);
+      this.logger.error(`Cache SET error for ${fullKey}:`, error);
     }
   }
 
   // ─── DELETE ───────────────────────────────────────────
   async del(key: string): Promise<void> {
-    if (!this.redis) return;
+    const fullKey = this.scoped(key);
+    if (!this.redis || !fullKey) return;
 
     try {
-      await this.redis.del(key);
-      this.logger.debug(`🗑️ Cache DEL: ${key}`);
+      await this.redis.del(fullKey);
+      this.logger.debug(`🗑️ Cache DEL: ${fullKey}`);
     } catch (error) {
-      this.logger.error(`Cache DEL error for ${key}:`, error);
+      this.logger.error(`Cache DEL error for ${fullKey}:`, error);
     }
   }
 
-  // ─── DELETE BY PATTERN ────────────────────────────────
+  // ─── DELETE BY PATTERN (chỉ trong tenant hiện tại) ────
   async delPattern(pattern: string): Promise<void> {
-    if (!this.redis) return;
+    const fullPattern = this.scoped(pattern);
+    if (!this.redis || !fullPattern) return;
 
     try {
-      const keys = await this.redis.keys(pattern);
+      const keys = await this.redis.keys(fullPattern);
       if (keys.length > 0) {
-        await Promise.all(keys.map((k) => this.redis!.del(k)));
+        await this.redis.del(...keys);
         this.logger.debug(
-          `🗑️ Cache DEL pattern: ${pattern} (${keys.length} keys)`,
+          `🗑️ Cache DEL pattern: ${fullPattern} (${keys.length} keys)`,
         );
       }
     } catch (error) {
-      this.logger.error(`Cache DEL pattern error for ${pattern}:`, error);
+      this.logger.error(`Cache DEL pattern error for ${fullPattern}:`, error);
     }
   }
 

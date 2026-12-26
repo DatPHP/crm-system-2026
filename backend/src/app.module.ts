@@ -17,6 +17,7 @@ import { CacheModule } from './cache/cache.module';
 import { GatewayModule } from './gateway/gateway.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { AuditModule } from './audit/audit.module';
+import { PlatformModule } from './platform/platform.module';
 
 @Module({
   imports: [
@@ -43,6 +44,7 @@ import { AuditModule } from './audit/audit.module';
     GatewayModule,
     NotificationsModule,
     AuditModule,
+    PlatformModule,
   ],
 })
 export class AppModule {}
