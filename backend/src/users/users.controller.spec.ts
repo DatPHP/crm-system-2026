@@ -1,0 +1,70 @@
+type UploadCallback = (error: unknown, result?: unknown) => void;
+let uploadOutcome: { error?: unknown; result?: unknown } = {};
+
+jest.mock('cloudinary', () => ({
+  v2: {
+    uploader: {
+      upload_stream: jest.fn((_opts: unknown, cb: UploadCallback) => ({
+        end: () => cb(uploadOutcome.error, uploadOutcome.result),
+      })),
+    },
+  },
+}));
+
+import { v2 as cloudinary } from 'cloudinary';
+import { UsersController } from './users.controller';
+import { UsersService } from './users.service';
+
+describe('UsersController', () => {
+  const service = {
+    getProfile: jest.fn(),
+    updateProfile: jest.fn(),
+    updateAvatar: jest.fn().mockResolvedValue({ avatar: 'url' }),
+    changePassword: jest.fn(),
+  };
+  const controller = new UsersController(service as unknown as UsersService);
+  const user = { id: 3 };
+  const file = { buffer: Buffer.from('img') } as Express.Multer.File;
+
+  beforeEach(() => jest.clearAllMocks());
+
+  it('profile and password calls use the current user id', async () => {
+    await controller.getProfile(user);
+    await controller.updateProfile(user, { name: 'New' });
+    await controller.changePassword(user, {
+      currentPassword: 'old12345',
+      newPassword: 'new12345',
+    });
+
+    expect(service.getProfile).toHaveBeenCalledWith(3);
+    expect(service.updateProfile).toHaveBeenCalledWith(3, { name: 'New' });
+    expect(service.changePassword).toHaveBeenCalledWith(3, {
+      currentPassword: 'old12345',
+      newPassword: 'new12345',
+    });
+  });
+
+  it('updateAvatar() uploads to crm-avatars and saves the secure URL', async () => {
+    uploadOutcome = { result: { secure_url: 'https://cdn/avatar.jpg' } };
+
+    await controller.updateAvatar(user, file);
+
+    expect(cloudinary.uploader.upload_stream).toHaveBeenCalledWith(
+      expect.objectContaining({ folder: 'crm-avatars' }),
+      expect.any(Function),
+    );
+    expect(service.updateAvatar).toHaveBeenCalledWith(
+      3,
+      'https://cdn/avatar.jpg',
+    );
+  });
+
+  it('updateAvatar() propagates upload errors without saving', async () => {
+    uploadOutcome = { error: new Error('upload failed') };
+
+    await expect(controller.updateAvatar(user, file)).rejects.toThrow(
+      'upload failed',
+    );
+    expect(service.updateAvatar).not.toHaveBeenCalled();
+  });
+});

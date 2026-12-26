@@ -13,6 +13,9 @@ jest.mock('bcrypt', () => ({
   compare: jest.fn().mockResolvedValue(true),
 }));
 import * as bcrypt from 'bcrypt';
+import { createHash } from 'crypto';
+
+const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
 
 // ─── MOCK DATA ────────────────────────────────────────
 const mockUser = {
@@ -48,12 +51,19 @@ const mockPrismaService = {
     delete: jest.fn(),
     deleteMany: jest.fn(),
   },
+  passwordResetToken: {
+    upsert: jest.fn(),
+    findUnique: jest.fn(),
+    delete: jest.fn(),
+  },
+  user: { update: jest.fn() },
 };
 
 const mockMailService = {
   sendMail: jest.fn(),
   sendWelcomeEmail: jest.fn().mockResolvedValue({}),
   sendPasswordResetEmail: jest.fn().mockResolvedValue({}),
+  sendResetPassword: jest.fn().mockResolvedValue(undefined),
 };
 
 // ─── TEST SUITE ───────────────────────────────────────
@@ -216,6 +226,98 @@ describe('AuthService', () => {
       expect(mockPrismaService.refreshToken.deleteMany).toHaveBeenCalledWith({
         where: { token: 'some-refresh-token' },
       });
+    });
+  });
+
+  // ─── FORGOT PASSWORD ──────────────────────────────────
+  describe('forgotPassword()', () => {
+    it('returns the generic message without revealing unknown emails', async () => {
+      mockUsersService.findByEmail.mockResolvedValue(null);
+
+      const result = await service.forgotPassword('nobody@gmail.com');
+
+      expect(result.message).toBe('If email exists, reset link has been sent');
+      expect(
+        mockPrismaService.passwordResetToken.upsert,
+      ).not.toHaveBeenCalled();
+      expect(mockMailService.sendResetPassword).not.toHaveBeenCalled();
+    });
+
+    it('stores only the token hash (15 min expiry) and emails the raw token', async () => {
+      mockUsersService.findByEmail.mockResolvedValue(mockUser);
+      const before = Date.now();
+
+      await service.forgotPassword(mockUser.email);
+
+      const upsertArgs = mockPrismaService.passwordResetToken.upsert.mock
+        .calls[0][0] as {
+        where: { userId: number };
+        create: { token: string; expiresAt: Date };
+      };
+      const rawToken = mockMailService.sendResetPassword.mock
+        .calls[0][2] as string;
+
+      expect(upsertArgs.where).toEqual({ userId: mockUser.id });
+      expect(rawToken).toMatch(/^[a-f0-9]{64}$/);
+      expect(upsertArgs.create.token).toBe(sha256(rawToken));
+      const ttl = upsertArgs.create.expiresAt.getTime() - before;
+      expect(ttl).toBeGreaterThan(14 * 60 * 1000);
+      expect(ttl).toBeLessThanOrEqual(15 * 60 * 1000 + 1000);
+      expect(mockMailService.sendResetPassword).toHaveBeenCalledWith(
+        mockUser.name,
+        mockUser.email,
+        rawToken,
+      );
+    });
+  });
+
+  // ─── RESET PASSWORD ───────────────────────────────────
+  describe('resetPassword()', () => {
+    it('rejects an unknown token, looked up by its sha256 hash', async () => {
+      mockPrismaService.passwordResetToken.findUnique.mockResolvedValue(null);
+
+      await expect(service.resetPassword('raw', 'newpass123')).rejects.toThrow(
+        UnauthorizedException,
+      );
+      expect(
+        mockPrismaService.passwordResetToken.findUnique,
+      ).toHaveBeenCalledWith({
+        where: { token: sha256('raw') },
+        include: { user: true },
+      });
+    });
+
+    it('rejects an expired token', async () => {
+      mockPrismaService.passwordResetToken.findUnique.mockResolvedValue({
+        id: 1,
+        userId: 1,
+        expiresAt: new Date(Date.now() - 1000),
+      });
+
+      await expect(service.resetPassword('raw', 'newpass123')).rejects.toThrow(
+        UnauthorizedException,
+      );
+      expect(mockPrismaService.user.update).not.toHaveBeenCalled();
+    });
+
+    it('saves the hashed password and deletes the used token', async () => {
+      mockPrismaService.passwordResetToken.findUnique.mockResolvedValue({
+        id: 5,
+        userId: 1,
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+
+      const result = await service.resetPassword('raw', 'newpass123');
+
+      expect(bcrypt.hash).toHaveBeenCalledWith('newpass123', 10);
+      expect(mockPrismaService.user.update).toHaveBeenCalledWith({
+        where: { id: 1 },
+        data: { password: 'hashedPassword123' },
+      });
+      expect(mockPrismaService.passwordResetToken.delete).toHaveBeenCalledWith({
+        where: { id: 5 },
+      });
+      expect(result.message).toBe('Password reset successfully');
     });
   });
 });
