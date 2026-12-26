@@ -84,6 +84,14 @@ describe('DTO validation (global ValidationPipe config)', () => {
       ).resolves.toEqual([]);
     });
 
+    it('rejects an order with no items', async () => {
+      const errors = await errorsOf(CreateOrderDto, {
+        customerId: 1,
+        items: [],
+      });
+      expect(errors).toContain('items must contain at least 1 elements');
+    });
+
     it('validates nested items', async () => {
       const errors = await errorsOf(CreateOrderDto, {
         customerId: 1,
