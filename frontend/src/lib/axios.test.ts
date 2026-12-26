@@ -116,7 +116,9 @@ describe("api axios instance", () => {
 
     it("lets the login page handle its own 403 (no redirect loop)", async () => {
       handler = (c) => fail(c, 403, { code: "TENANT_SUSPENDED" });
-      await expect(api.post("/auth/login", {})).rejects.toBeInstanceOf(AxiosError);
+      await expect(api.post("/auth/login", {})).rejects.toBeInstanceOf(
+        AxiosError,
+      );
       expect(redirect).not.toHaveBeenCalled();
     });
 
@@ -142,7 +144,9 @@ describe("api axios instance", () => {
     const post = vi.spyOn(axios, "post");
     handler = (c) => fail(c, 401);
 
-    await expect(api.post("/auth/login", {})).rejects.toBeInstanceOf(AxiosError);
+    await expect(api.post("/auth/login", {})).rejects.toBeInstanceOf(
+      AxiosError,
+    );
 
     expect(post).not.toHaveBeenCalled();
     expect(redirect).not.toHaveBeenCalled();
@@ -160,14 +164,75 @@ describe("api axios instance", () => {
 
       const res = await api.get("/orders/1");
 
-      expect(post).toHaveBeenCalledWith("http://localhost:3000/api/auth/refresh", {
-        refreshToken: "ref-1",
-      });
+      expect(post).toHaveBeenCalledWith(
+        "http://localhost:3000/api/auth/refresh",
+        {
+          refreshToken: "ref-1",
+        },
+      );
       expect(res.data).toEqual({ id: 1 });
       expect(adapter).toHaveBeenCalledTimes(2);
       expect(authHeaderOf(1)).toBe("Bearer fresh");
       expect(localStorage.getItem("accessToken")).toBe("fresh");
       expect(localStorage.getItem("refreshToken")).toBe("ref-2");
+    });
+
+    it("parallel 401s share ONE refresh call (rotated token is not reused)", async () => {
+      localStorage.setItem("accessToken", "expired");
+      localStorage.setItem("refreshToken", "ref-1");
+      let resolveRefresh!: (v: unknown) => void;
+      const post = vi.spyOn(axios, "post").mockReturnValue(
+        new Promise((r) => {
+          resolveRefresh = r;
+        }) as never,
+      );
+      handler = (c) =>
+        c.headers.Authorization === "Bearer fresh"
+          ? ok(c, { url: c.url })
+          : fail(c, 401);
+
+      const pending = Promise.all([
+        api.get("/orders"),
+        api.get("/customers"),
+        api.get("/dashboard/summary"),
+      ]);
+      await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+      resolveRefresh({ data: { accessToken: "fresh", refreshToken: "ref-2" } });
+      const results = await pending;
+
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(results.map((r) => r.data.url)).toEqual([
+        "/orders",
+        "/customers",
+        "/dashboard/summary",
+      ]);
+      expect(redirect).not.toHaveBeenCalled();
+      expect(localStorage.getItem("refreshToken")).toBe("ref-2");
+    });
+
+    it("a later 401 after a finished refresh triggers a new refresh", async () => {
+      localStorage.setItem("refreshToken", "ref-1");
+      const post = vi
+        .spyOn(axios, "post")
+        .mockResolvedValueOnce({
+          data: { accessToken: "a1", refreshToken: "ref-2" },
+        })
+        .mockResolvedValueOnce({
+          data: { accessToken: "a2", refreshToken: "ref-3" },
+        });
+      let calls = 0;
+      handler = (c) => (calls++ % 2 === 0 ? fail(c, 401) : ok(c));
+
+      await api.get("/orders");
+      await api.get("/orders");
+
+      expect(post).toHaveBeenCalledTimes(2);
+      expect(post).toHaveBeenLastCalledWith(
+        "http://localhost:3000/api/auth/refresh",
+        {
+          refreshToken: "ref-2",
+        },
+      );
     });
 
     it("keeps the old refresh token if the server does not rotate it", async () => {

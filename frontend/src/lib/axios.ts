@@ -21,12 +21,33 @@ api.interceptors.request.use((config) => {
 const isAuthRoute = (config?: InternalAxiosRequestConfig) =>
   !!config?.url?.startsWith("/auth/");
 
+// Refresh token chỉ dùng được 1 lần (server xoay vòng). Khi nhiều request cùng
+// nhận 401 (vd. dashboard gọi song song), chỉ gửi MỘT lần /auth/refresh và cho
+// tất cả request chờ chung kết quả — nếu không, các lần sau sẽ dùng token đã bị
+// xoay và người dùng bị đăng xuất oan.
+let refreshInFlight: Promise<string> | null = null;
+
+function refreshAccessToken(refreshToken: string): Promise<string> {
+  refreshInFlight ??= axios
+    .post(`${BASE_URL}/auth/refresh`, { refreshToken })
+    .then((res) => {
+      localStorage.setItem("accessToken", res.data.accessToken);
+      if (res.data.refreshToken) {
+        localStorage.setItem("refreshToken", res.data.refreshToken);
+      }
+      return res.data.accessToken as string;
+    })
+    .finally(() => {
+      refreshInFlight = null;
+    });
+  return refreshInFlight;
+}
+
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config as
-      | (InternalAxiosRequestConfig & { _retry?: boolean })
-      | undefined;
+      (InternalAxiosRequestConfig & { _retry?: boolean }) | undefined;
 
     // Công ty bị tạm ngưng / tài khoản bị khoá → thông báo rồi đăng xuất
     const lockReason = lockReasonOf(error);
@@ -50,14 +71,7 @@ api.interceptors.response.use(
       }
 
       try {
-        const res = await axios.post(`${BASE_URL}/auth/refresh`, {
-          refreshToken,
-        });
-        const newAccessToken = res.data.accessToken;
-        localStorage.setItem("accessToken", newAccessToken);
-        if (res.data.refreshToken) {
-          localStorage.setItem("refreshToken", res.data.refreshToken);
-        }
+        const newAccessToken = await refreshAccessToken(refreshToken);
         originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
         return api(originalRequest);
       } catch (refreshError) {
