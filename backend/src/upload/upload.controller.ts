@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Controller,
   Post,
   Delete,
@@ -18,10 +19,13 @@ import {
 } from '@nestjs/swagger';
 import { UploadService } from './upload.service';
 import { JwtAuthGuard } from '../guards/jwt.guard';
+import { RolesGuard } from '../guards/roles.guard';
+import { Roles } from '../decorators/roles.decorator';
 
 @ApiTags('Upload')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Roles('ADMIN', 'SUPER_ADMIN') // sửa ảnh sản phẩm = sửa sản phẩm → chỉ ADMIN+
 @Controller('upload')
 export class UploadController {
   constructor(private uploadService: UploadService) {}
@@ -46,6 +50,7 @@ export class UploadController {
     @Param('id', ParseIntPipe) id: number,
     @UploadedFile() file: Express.Multer.File,
   ) {
+    if (!file) throw new BadRequestException('File is required');
     return this.uploadService.uploadProductImage(
       id,
       file.buffer,
