@@ -1,6 +1,7 @@
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { Toaster } from "sonner";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { queryClient } from "./lib/queryClient";
 
 import LoginPage from "./pages/LoginPage";
 import RegisterPage from "./pages/RegisterPage";
@@ -17,8 +18,9 @@ import ForgotPasswordPage from "./pages/ForgotPasswordPage";
 import ResetPasswordPage from "./pages/ResetPasswordPage";
 import ProfilePage from "./pages/ProfilePage";
 import AuditLogsPage from "./pages/AuditLogsPage";
-
-const queryClient = new QueryClient();
+import TeamPage from "./pages/TeamPage";
+import PlatformPage from "./pages/PlatformPage";
+import RequireRole from "./routes/RequireRole";
 
 export default function App() {
   return (
@@ -48,6 +50,22 @@ export default function App() {
             <Route path="orders/:id" element={<OrderDetailPage />} />
             <Route path="profile" element={<ProfilePage />} />
             <Route path="audit-logs" element={<AuditLogsPage />} />
+            <Route
+              path="team"
+              element={
+                <RequireRole roles={["SUPER_ADMIN", "ADMIN"]}>
+                  <TeamPage />
+                </RequireRole>
+              }
+            />
+            <Route
+              path="platform"
+              element={
+                <RequireRole platformAdmin>
+                  <PlatformPage />
+                </RequireRole>
+              }
+            />
           </Route>
           <Route path="*" element={<Navigate to="/login" replace />} />
         </Routes>

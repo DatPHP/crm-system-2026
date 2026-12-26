@@ -1,20 +1,31 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import api from "../lib/axios";
+import { clearLocalSession } from "../lib/session";
+import { queryClient } from "../lib/queryClient";
 
-interface User {
+export interface AuthTenant {
+  id: number;
+  name: string;
+  slug: string;
+  plan: string;
+}
+
+export interface AuthUser {
   id: number;
   name: string;
   email: string;
   role: string;
   avatar?: string | null;
+  isPlatformAdmin?: boolean;
+  tenant?: AuthTenant | null;
 }
 
 interface AuthState {
-  user: User | null;
+  user: AuthUser | null;
   accessToken: string | null;
   refreshToken: string | null;
-  setAuth: (user: User, accessToken: string, refreshToken: string) => void;
+  setAuth: (user: AuthUser, accessToken: string, refreshToken: string) => void;
   logout: () => Promise<void>;
   isAuthenticated: () => boolean;
 }
@@ -27,6 +38,8 @@ export const useAuthStore = create<AuthState>()(
       refreshToken: null,
 
       setAuth: (user, accessToken, refreshToken) => {
+        // Phiên mới (có thể là công ty khác) → không dùng lại cache của phiên trước
+        queryClient.clear();
         // Vẫn giữ localStorage riêng cho axios interceptor đọc trực tiếp
         localStorage.setItem("accessToken", accessToken);
         localStorage.setItem("refreshToken", refreshToken);
@@ -39,11 +52,11 @@ export const useAuthStore = create<AuthState>()(
         if (refreshToken) {
           try {
             await api.post("/auth/logout", { refreshToken });
-          } catch {}
+          } catch {
+            // vẫn xoá phiên ở client dù server lỗi
+          }
         }
-        localStorage.removeItem("accessToken");
-        localStorage.removeItem("refreshToken");
-        localStorage.removeItem("token");
+        clearLocalSession();
         set({ user: null, accessToken: null, refreshToken: null });
       },
 
@@ -57,10 +70,10 @@ export const useAuthStore = create<AuthState>()(
     {
       name: "auth-storage", // key trong localStorage
       partialize: (state) => ({
-        user:         state.user,
-        accessToken:  state.accessToken,
+        user: state.user,
+        accessToken: state.accessToken,
         refreshToken: state.refreshToken,
       }),
-    }
-  )
+    },
+  ),
 );

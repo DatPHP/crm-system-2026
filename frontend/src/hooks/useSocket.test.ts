@@ -63,13 +63,46 @@ describe("useSocket", () => {
     const { useSocket } = await loadHook();
     renderHook(() => useSocket());
 
-    expect(ioMock).toHaveBeenCalledWith("http://localhost:3000", {
-      autoConnect: false,
-      transports: ["websocket", "polling"],
-      reconnectionDelay: 1000,
-      reconnectionAttempts: 5,
-    });
+    expect(ioMock).toHaveBeenCalledWith(
+      "http://localhost:3000",
+      expect.objectContaining({
+        autoConnect: false,
+        transports: ["websocket", "polling"],
+        reconnectionDelay: 1000,
+        reconnectionAttempts: 5,
+        auth: expect.any(Function),
+      }),
+    );
     expect(fakeSocket.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends the CURRENT access token in the handshake (read on every connect)", async () => {
+    const { useSocket } = await loadHook();
+    renderHook(() => useSocket());
+    const calls = ioMock.mock.calls as unknown as [
+      string,
+      { auth: (cb: (data: object) => void) => void },
+    ][];
+    const opts = calls[0][1];
+    const cb = vi.fn();
+
+    localStorage.setItem("accessToken", "tok-1");
+    opts.auth(cb);
+    localStorage.setItem("accessToken", "tok-2");
+    opts.auth(cb);
+
+    expect(cb).toHaveBeenNthCalledWith(1, { token: "tok-1" });
+    expect(cb).toHaveBeenNthCalledWith(2, { token: "tok-2" });
+  });
+
+  it("disconnects when the session ends (logout / account locked)", async () => {
+    const { useSocket } = await loadHook();
+    const session = await import("../lib/session");
+    renderHook(() => useSocket());
+
+    session.clearLocalSession();
+
+    expect(fakeSocket.disconnect).toHaveBeenCalled();
   });
 
   it("tracks connected state from socket events", async () => {

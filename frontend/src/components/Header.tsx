@@ -1,9 +1,9 @@
-import { Menu, LogOut, User } from "lucide-react";
+import { Menu, LogOut, User, Building2 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useAuthStore } from "../store/auth.store";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import ConnectionStatus from "./ConnectionStatus";
 import ThemeToggle from "./ThemeToggle";
 import { userService } from "../services/user.service";
@@ -26,6 +26,28 @@ export default function Header({
     staleTime: 1000 * 60 * 5, // cache 5 phút
   });
 
+  // Đồng bộ store với profile mới nhất (phiên cũ trước Phase C chưa có tenant,
+  // hoặc vai trò / quyền platform vừa thay đổi) → Sidebar hiển thị đúng menu.
+  useEffect(() => {
+    if (!profile || !user) return;
+    const tenant = profile.tenant ?? null;
+    if (
+      user.role !== profile.role ||
+      user.isPlatformAdmin !== (profile.isPlatformAdmin ?? false) ||
+      user.tenant?.id !== tenant?.id ||
+      user.tenant?.name !== tenant?.name
+    ) {
+      useAuthStore.setState({
+        user: {
+          ...user,
+          role: profile.role,
+          isPlatformAdmin: profile.isPlatformAdmin ?? false,
+          tenant,
+        },
+      });
+    }
+  }, [profile, user]);
+
   const handleLogout = async () => {
     await logout();
     toast.success("Đã đăng xuất");
@@ -34,6 +56,9 @@ export default function Header({
 
   const displayName = profile?.name || user?.name || "Admin";
   const displayAvatar = profile?.avatar || null;
+  // Tên công ty (tenant) đang làm việc — luôn thấy rõ mình đang ở công ty nào
+  const companyName = profile?.tenant?.name ?? user?.tenant?.name;
+  const plan = profile?.tenant?.plan ?? user?.tenant?.plan;
   const initials = displayName.charAt(0).toUpperCase();
 
   return (
@@ -45,12 +70,31 @@ export default function Header({
       shadow-sm transition-colors duration-200
     "
     >
-      <button
-        onClick={onToggleSidebar}
-        className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300"
-      >
-        <Menu size={20} />
-      </button>
+      <div className="flex items-center gap-3 min-w-0">
+        <button
+          onClick={onToggleSidebar}
+          aria-label="Toggle sidebar"
+          className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300"
+        >
+          <Menu size={20} />
+        </button>
+        {companyName && (
+          <div
+            data-testid="company-name"
+            className="flex items-center gap-2 min-w-0 text-sm text-gray-700 dark:text-gray-200"
+          >
+            <Building2 size={16} className="shrink-0 text-blue-600 dark:text-blue-400" />
+            <span className="font-semibold truncate max-w-[12rem] sm:max-w-xs" title={companyName}>
+              {companyName}
+            </span>
+            {plan && (
+              <span className="hidden sm:inline px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300">
+                {plan}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
 
       <div className="flex items-center gap-2">
         <ConnectionStatus />

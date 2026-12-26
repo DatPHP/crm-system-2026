@@ -10,9 +10,10 @@ Sentry.init({
   environment: import.meta.env.MODE,
   integrations: [
     Sentry.browserTracingIntegration(),
+    // Multi-tenant: replay KHÔNG được ghi dữ liệu khách hàng của công ty nào
     Sentry.replayIntegration({
-      maskAllText: false,
-      blockAllMedia: false,
+      maskAllText: true,
+      blockAllMedia: true,
     }),
   ],
   tracesSampleRate: 1.0,

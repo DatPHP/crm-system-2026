@@ -6,16 +6,21 @@ import axios, {
   type InternalAxiosRequestConfig,
 } from "axios";
 import api from "./axios";
+import { browser } from "./session";
 
 type Handler = (config: InternalAxiosRequestConfig) => Promise<AxiosResponse>;
 
 const ok = (config: InternalAxiosRequestConfig, data: unknown = {}) =>
   Promise.resolve({ data, status: 200, statusText: "OK", headers: {}, config });
 
-const fail = (config: InternalAxiosRequestConfig, status: number) =>
+const fail = (
+  config: InternalAxiosRequestConfig,
+  status: number,
+  data: unknown = {},
+) =>
   Promise.reject(
     new AxiosError("fail", "ERR_BAD_REQUEST", config, null, {
-      data: {},
+      data,
       status,
       statusText: "",
       headers: {},
@@ -27,9 +32,12 @@ let handler: Handler;
 const adapter = vi.fn<AxiosAdapter>((config) => handler(config));
 const originalAdapter = api.defaults.adapter;
 
+let redirect: ReturnType<typeof vi.spyOn>;
+
 beforeEach(() => {
   api.defaults.adapter = adapter;
   adapter.mockClear();
+  redirect = vi.spyOn(browser, "redirect").mockImplementation(() => {});
 });
 
 afterEach(() => {
@@ -76,6 +84,68 @@ describe("api axios instance", () => {
       response: { status: 500 },
     });
     expect(post).not.toHaveBeenCalled();
+  });
+
+  describe("account / company locked (403 + code)", () => {
+    it.each(["TENANT_SUSPENDED", "USER_DEACTIVATED"])(
+      "%s → wipes the session and goes to /login with the reason",
+      async (code) => {
+        localStorage.setItem("accessToken", "acc");
+        localStorage.setItem("refreshToken", "ref");
+        localStorage.setItem("auth-storage", "{}");
+        handler = (c) => fail(c, 403, { code });
+
+        await expect(api.get("/orders")).rejects.toBeInstanceOf(AxiosError);
+
+        expect(localStorage.getItem("accessToken")).toBeNull();
+        expect(localStorage.getItem("refreshToken")).toBeNull();
+        expect(localStorage.getItem("auth-storage")).toBeNull();
+        expect(redirect).toHaveBeenCalledWith(`/login?reason=${code}`);
+      },
+    );
+
+    it("a plain 403 (missing role) does NOT log the user out", async () => {
+      localStorage.setItem("accessToken", "acc");
+      handler = (c) => fail(c, 403, { message: "Required role: ADMIN" });
+
+      await expect(api.get("/audit-logs")).rejects.toBeInstanceOf(AxiosError);
+
+      expect(localStorage.getItem("accessToken")).toBe("acc");
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it("lets the login page handle its own 403 (no redirect loop)", async () => {
+      handler = (c) => fail(c, 403, { code: "TENANT_SUSPENDED" });
+      await expect(api.post("/auth/login", {})).rejects.toBeInstanceOf(AxiosError);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it("refresh rejected because the company was suspended → reason is kept", async () => {
+      localStorage.setItem("refreshToken", "ref-1");
+      vi.spyOn(axios, "post").mockRejectedValue(
+        new AxiosError("x", "ERR", undefined, null, {
+          data: { code: "TENANT_SUSPENDED" },
+          status: 403,
+          statusText: "",
+          headers: {},
+          config: {} as InternalAxiosRequestConfig,
+        }),
+      );
+      handler = (c) => fail(c, 401);
+
+      await expect(api.get("/orders")).rejects.toBeInstanceOf(AxiosError);
+      expect(redirect).toHaveBeenCalledWith("/login?reason=TENANT_SUSPENDED");
+    });
+  });
+
+  it("a wrong password (401 on /auth/login) does not trigger a refresh", async () => {
+    const post = vi.spyOn(axios, "post");
+    handler = (c) => fail(c, 401);
+
+    await expect(api.post("/auth/login", {})).rejects.toBeInstanceOf(AxiosError);
+
+    expect(post).not.toHaveBeenCalled();
+    expect(redirect).not.toHaveBeenCalled();
   });
 
   describe("on 401", () => {

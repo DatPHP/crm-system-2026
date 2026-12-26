@@ -4,6 +4,7 @@ vi.mock("../lib/axios", () => ({ default: { post: vi.fn() } }));
 
 import api from "../lib/axios";
 import { useAuthStore } from "./auth.store";
+import { queryClient } from "../lib/queryClient";
 
 const user = { id: 1, name: "Admin", email: "a@b.c", role: "SUPER_ADMIN" };
 const post = vi.mocked(api.post);
@@ -50,6 +51,19 @@ describe("useAuthStore", () => {
     expect(useAuthStore.getState().user?.role).toBe("SUPER_ADMIN");
   });
 
+  it("setAuth() drops the previous session's cached data (other company)", () => {
+    queryClient.setQueryData(["customers"], ["Company A customer"]);
+
+    useAuthStore.getState().setAuth(
+      { ...user, tenant: { id: 2, name: "B", slug: "b", plan: "FREE" } },
+      "acc",
+      "ref",
+    );
+
+    expect(queryClient.getQueryData(["customers"])).toBeUndefined();
+    expect(useAuthStore.getState().user?.tenant?.name).toBe("B");
+  });
+
   describe("isAuthenticated()", () => {
     it("is false with no token anywhere", () => {
       expect(useAuthStore.getState().isAuthenticated()).toBe(false);
@@ -77,6 +91,16 @@ describe("useAuthStore", () => {
       expect(useAuthStore.getState().user).toBeNull();
       expect(localStorage.getItem("accessToken")).toBeNull();
       expect(localStorage.getItem("refreshToken")).toBeNull();
+    });
+
+    it("also clears the query cache so the next user starts clean", async () => {
+      useAuthStore.getState().setAuth(user, "acc", "ref");
+      queryClient.setQueryData(["orders"], ["secret"]);
+      post.mockResolvedValue({});
+
+      await useAuthStore.getState().logout();
+
+      expect(queryClient.getQueryData(["orders"])).toBeUndefined();
     });
 
     it("still clears the session if the server call fails", async () => {
